@@ -1659,6 +1659,10 @@ pub(crate) fn output_resource<'a>(list: &crate::host::HostList, resource: This) 
 /// (`crate::cardzones`).
 pub(crate) const CARD_UPSCALING: &str = "layer: DLSS upscaling";
 
+fn bias_mask_on_from(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+}
+
 /// Opt-in bias-current-color mask (`LARP_DLSS_BIAS_MASK=1`): feeds the
 /// title's FidelityFX reactive mask (`0xD8`) to NGX as
 /// `DLSS.Input.Bias.Current.Color.Mask`. Off by default because the reactive
@@ -1666,10 +1670,7 @@ pub(crate) const CARD_UPSCALING: &str = "layer: DLSS upscaling";
 /// can cause shimmer under Preset M/F.
 fn bias_mask_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_DLSS_BIAS_MASK")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
-    })
+    *ON.get_or_init(|| bias_mask_on_from(std::env::var("LARP_DLSS_BIAS_MASK").ok().as_deref()))
 }
 
 /// Supported `FfxApiResourceState` bit-to-legacy-D3D12-state pairs
@@ -2040,9 +2041,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 mod tests {
     use super::{
         FFX_LEGACY_STATE_MAP, FfxLegacyState, History, PRESET_K, PRESET_M, PresetChoice,
-        crop_grid_padding, crop_padding_from, ffx_legacy_state, parse_negate_jitter, parse_preset,
-        plan_reactive_transition, sanitize_jitter, sanitize_mv_scale, sanitize_scalars,
-        with_reactive_transition,
+        bias_mask_on_from, crop_grid_padding, crop_padding_from, ffx_legacy_state,
+        parse_negate_jitter, parse_preset, plan_reactive_transition, sanitize_jitter,
+        sanitize_mv_scale, sanitize_scalars, with_reactive_transition,
     };
 
     const NGX_SUCCESS: u32 = 1;
@@ -2213,11 +2214,28 @@ mod tests {
             );
         }
 
-        // Unsupported bits (bit 7 and bits >= 10) are surfaced explicitly rather than dropped.
-        assert_eq!(
-            ffx_legacy_state(1 << 7),
-            FfxLegacyState { legacy: 0, unknown_bits: 1 << 7 }
-        );
+        // Unsupported bits (bit 7 and bits 10..=31) are surfaced explicitly rather
+        // than dropped or collapsed to COMMON (`0x0`), and `plan_reactive_transition`
+        // refuses to emit transitions for them.
+        for bit in std::iter::once(7).chain(10..32) {
+            let unknown = 1u32 << bit;
+            assert_eq!(
+                ffx_legacy_state(unknown),
+                FfxLegacyState { legacy: 0, unknown_bits: unknown },
+                "bit {bit}"
+            );
+            assert_eq!(
+                ffx_legacy_state(crate::ffx::STATE_UNORDERED_ACCESS | unknown),
+                FfxLegacyState { legacy: 0x8, unknown_bits: unknown },
+                "bit {bit} with UAV"
+            );
+            assert_eq!(plan_reactive_transition(true, true, unknown), None, "bit {bit}");
+            assert_eq!(
+                plan_reactive_transition(true, true, crate::ffx::STATE_UNORDERED_ACCESS | unknown),
+                None,
+                "bit {bit} with UAV"
+            );
+        }
         assert_eq!(
             ffx_legacy_state(crate::ffx::STATE_UNORDERED_ACCESS | (1 << 7) | (1 << 12)),
             FfxLegacyState { legacy: 0x8, unknown_bits: (1 << 7) | (1 << 12) }
@@ -2278,6 +2296,12 @@ mod tests {
         }
 
         // Disabled flag, missing host side, or unknown bits emit no transitions.
+        for off in [None, Some(""), Some("0"), Some("off"), Some("false")] {
+            assert!(!bias_mask_on_from(off), "expected false for {off:?}");
+        }
+        for on in [Some("1"), Some(" 1 "), Some("on"), Some("TRUE")] {
+            assert!(bias_mask_on_from(on), "expected true for {on:?}");
+        }
         assert_eq!(plan_reactive_transition(false, true, crate::ffx::STATE_UNORDERED_ACCESS), None);
         assert_eq!(plan_reactive_transition(true, false, crate::ffx::STATE_UNORDERED_ACCESS), None);
         assert_eq!(plan_reactive_transition(true, true, 1 << 7), None);
