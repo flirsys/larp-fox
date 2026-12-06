@@ -107,6 +107,18 @@ pub(crate) fn defer_worker() -> bool {
     defer_mode() == 3
 }
 
+/// An announcement's bytes are taken with the fed heap's lock let go
+/// (`crate::heapfeed`, `Feed`), not under it.
+#[inline]
+pub(crate) fn opt_feed_unlocked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_FEED_UNLOCKED",
+        "heap bytes taken with the feed's lock let go",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{defer_mode_of, flag_on};
