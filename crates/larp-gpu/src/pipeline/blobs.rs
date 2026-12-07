@@ -40,11 +40,11 @@
 //! - The list of the title's creations (`created`) is appended to by the
 //!   writer (at most every 20 s, from the sweep), and at the end.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{self, Relaxed}};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -92,12 +92,105 @@ enum Scope<'a> {
 }
 
 type Pending = Mutex<HashMap<String, Arc<[u8]>>>;
+type DiskIndex = OnceLock<RwLock<HashSet<[u8; 16]>>>;
+
+/// Bounds concurrent background cold D3D12 driver compiles (`create(None)`),
+/// each of which can allocate ~400-600 MB working set inside the driver.
+/// Cached blob loads (`create(Some)`), shader translations, and disk I/O do
+/// not acquire a permit, so startup workers can utilize all logical CPUs
+/// safely on 16-24 GiB machines.
+struct CompileGate {
+    state: Mutex<(usize, usize)>,
+    cv: Condvar,
+}
+
+impl CompileGate {
+    const fn new() -> Self {
+        Self { state: Mutex::new((0, usize::MAX)), cv: Condvar::new() }
+    }
+
+    fn set_limit(&self, limit: usize) {
+        let limit = limit.max(1);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.1 = limit;
+        self.cv.notify_all();
+    }
+
+    fn acquire(&self) -> CompilePermit<'_> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while state.0 >= state.1 {
+            state = self.cv.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        state.0 += 1;
+        CompilePermit(self)
+    }
+}
+
+struct CompilePermit<'a>(&'a CompileGate);
+
+impl Drop for CompilePermit<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.0 = state.0.saturating_sub(1);
+        self.0.cv.notify_one();
+    }
+}
+
+static COMPILE_GATE: CompileGate = CompileGate::new();
+
+/// Sets the maximum number of concurrent background cold driver compiles
+/// (`create(None)`). In-play title waits bypass this gate so draws never stall
+/// behind background warmup compiles.
+pub(crate) fn set_compile_limit(limit: usize) {
+    COMPILE_GATE.set_limit(limit);
+}
+
+#[inline]
+fn hex_nibble(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    }
+}
+
+/// Parses 32 lower-case hex digits into 16 bytes; `None` for anything else.
+pub(crate) fn hex16(text: &str) -> Option<[u8; 16]> {
+    let digits = text.as_bytes();
+    if digits.len() != 32 {
+        return None;
+    }
+    let mut bytes = [0u8; 16];
+    for (byte, pair) in bytes.iter_mut().zip(digits.chunks_exact(2)) {
+        *byte = (hex_nibble(pair[0])? << 4) | hex_nibble(pair[1])?;
+    }
+    Some(bytes)
+}
+
+/// Formats 16 bytes into a 32-byte lower-case ASCII hex buffer on the stack.
+fn hex16_buf(bytes: &[u8; 16]) -> [u8; 32] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 32];
+    for (i, &b) in bytes.iter().enumerate() {
+        out[i * 2] = HEX[(b >> 4) as usize];
+        out[i * 2 + 1] = HEX[(b & 0x0f) as usize];
+    }
+    out
+}
 
 struct Store {
     entries: Option<PathBuf>,
     /// Entries awaiting the writer, or retained for this process when the
     /// native device's identity could not be established.
     pending: Arc<Pending>,
+    /// Number of entries currently in `pending`, updated under `pending`'s
+    /// lock so readers can skip locking when the writer queue is empty.
+    pending_count: Arc<AtomicUsize>,
+    /// Optional startup snapshot of valid on-disk blob entries populated by
+    /// [`Store::prime_disk_index`] across the 256 hex buckets, kept in sync on
+    /// writes and invalidations. When unprimed, [`Store::on_disk`] falls back
+    /// to per-file `std::fs::metadata`.
+    disk_index: Arc<DiskIndex>,
     /// What `pending` retains for this process, with no `entries`
     /// ([`retain`]): untouched while there is a writer. Always locked after
     /// `pending`.
@@ -174,14 +267,151 @@ impl Store {
             Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
             Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
         };
-        Self { entries, pending: Arc::default(), retained: Mutex::default(), retained_cap }
+        Self {
+            entries,
+            pending: Arc::default(),
+            pending_count: Arc::new(AtomicUsize::new(0)),
+            disk_index: Arc::new(OnceLock::new()),
+            retained: Mutex::default(),
+            retained_cap,
+        }
+    }
+
+    /// Scans the 256 hex bucket directories in parallel to build an in-memory
+    /// index of valid on-disk blobs, replacing ~100k per-file `stat` syscalls
+    /// during startup with O(1) lookups. On Windows `DirEntry::metadata` reads
+    /// file type and length straight from `WIN32_FIND_DATAW` without opening
+    /// each file.
+    fn prime_disk_index(&self) {
+        if self.disk_index.get().is_some() {
+            return;
+        }
+        let Some(dir) = &self.entries else { return };
+        let began = Instant::now();
+        let mut buckets: Vec<(u8, PathBuf)> = Vec::new();
+        match std::fs::read_dir(dir) {
+            Ok(iter) => {
+                for entry in iter.flatten() {
+                    let name = entry.file_name();
+                    let bytes = name.as_encoded_bytes();
+                    if bytes.len() == 2
+                        && let (Some(hi), Some(lo)) = (hex_nibble(bytes[0]), hex_nibble(bytes[1]))
+                        && entry.file_type().is_ok_and(|t| t.is_dir())
+                    {
+                        buckets.push(((hi << 4) | lo, entry.path()));
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let _ = self.disk_index.set(RwLock::new(HashSet::new()));
+                return;
+            }
+            Err(e) => {
+                tracing::debug!(
+                    error = %e,
+                    dir = %dir.display(),
+                    "pipeline blobs: directory scan skipped, falling back to per-file metadata"
+                );
+                return;
+            }
+        }
+        let threads = std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .clamp(1, 8)
+            .min(buckets.len().max(1));
+        let next = AtomicUsize::new(0);
+        let chunks: Vec<Vec<[u8; 16]>> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..threads)
+                .map(|_| {
+                    let buckets = &buckets;
+                    let next = &next;
+                    s.spawn(move || {
+                        let mut found = Vec::new();
+                        loop {
+                            let idx = next.fetch_add(1, Relaxed);
+                            let Some((prefix, path)) = buckets.get(idx) else { break };
+                            let Ok(iter) = std::fs::read_dir(path) else { continue };
+                            for entry in iter.flatten() {
+                                let name = entry.file_name();
+                                let digits = name.as_encoded_bytes();
+                                if digits.len() != 30 {
+                                    continue;
+                                }
+                                let mut key = [0u8; 16];
+                                key[0] = *prefix;
+                                let mut ok = true;
+                                for (byte, pair) in key[1..].iter_mut().zip(digits.chunks_exact(2)) {
+                                    let (Some(hi), Some(lo)) = (hex_nibble(pair[0]), hex_nibble(pair[1])) else {
+                                        ok = false;
+                                        break;
+                                    };
+                                    *byte = (hi << 4) | lo;
+                                }
+                                if ok && entry.metadata().is_ok_and(|m| m.is_file() && m.len() > HEADER as u64) {
+                                    found.push(key);
+                                }
+                            }
+                        }
+                        found
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+        });
+        let total: usize = chunks.iter().map(Vec::len).sum();
+        let mut set = HashSet::with_capacity(total);
+        for chunk in chunks {
+            set.extend(chunk);
+        }
+        let count = set.len();
+        if self.disk_index.set(RwLock::new(set)).is_ok() {
+            tracing::info!(
+                blobs = count,
+                buckets = buckets.len(),
+                ms = began.elapsed().as_millis() as u64,
+                "pipeline blobs: indexed on-disk entries"
+            );
+        }
+    }
+
+    fn unindex(&self, name: &str) {
+        if let Some(index) = self.disk_index.get()
+            && let Some(key) = hex16(name)
+        {
+            index.write().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        }
     }
 
     fn on_disk(&self, name: &str) -> bool {
-        if self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name) {
+        if self.pending_count.load(Ordering::Acquire) > 0
+            && self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name)
+        {
             return true;
         }
+        if let Some(index) = self.disk_index.get()
+            && let Some(key) = hex16(name)
+        {
+            return index.read().unwrap_or_else(|e| e.into_inner()).contains(&key);
+        }
         self.entries.as_ref().is_some_and(|dir| {
+            std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
+        })
+    }
+
+    fn on_disk_bytes(&self, key: &[u8; 16]) -> bool {
+        if self.pending_count.load(Ordering::Acquire) > 0 {
+            let buf = hex16_buf(key);
+            let name = std::str::from_utf8(&buf).unwrap();
+            if self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name) {
+                return true;
+            }
+        }
+        if let Some(index) = self.disk_index.get() {
+            return index.read().unwrap_or_else(|e| e.into_inner()).contains(key);
+        }
+        self.entries.as_ref().is_some_and(|dir| {
+            let buf = hex16_buf(key);
+            let name = std::str::from_utf8(&buf).unwrap();
             std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
         })
     }
@@ -481,10 +711,24 @@ pub(crate) fn entries_dir() -> Option<&'static Path> {
     store()?.entries.as_deref()
 }
 
-/// Whether the blob named `name` is queued for the writer or on disk
-/// ([`Store::on_disk`]): what [`unless_on_disk`] passes a pipeline over for.
-pub(crate) fn on_disk(name: &str) -> bool {
-    store().is_some_and(|store| store.on_disk(name))
+/// Builds the in-memory index of on-disk blob entries once at startup so
+/// [`on_disk_bytes`] and [`Store::on_disk`] avoid tens of thousands of
+/// individual filesystem metadata syscalls.
+pub(crate) fn prime_on_disk_index() {
+    if let Some(store) = store() {
+        store.prime_disk_index();
+    }
+}
+
+/// Whether the in-memory on-disk blob index has been populated for this run.
+pub(crate) fn is_disk_index_primed() -> bool {
+    store().is_some_and(|store| store.disk_index.get().is_some())
+}
+
+/// Whether the blob named by `key` (the 16-byte binary form of a 32-hex blob
+/// name) is queued for the writer or on disk ([`Store::on_disk_bytes`]).
+pub(crate) fn on_disk_bytes(key: &[u8; 16]) -> bool {
+    store().is_some_and(|store| store.on_disk_bytes(key))
 }
 
 /// `make`'s result and whether it was passed over: with `warming`, a
@@ -538,18 +782,32 @@ fn note_in_play(from_blob: bool, driver: Duration) {
 
 /// What [`read`] found for a pipeline.
 enum Found {
-    /// The host's blob.
-    Blob(Arc<[u8]>),
+    /// Still queued for the writer or retained in process.
+    Pending(Arc<[u8]>),
+    /// Verified file read from disk; the host's blob starts at `HEADER`.
+    Disk(Vec<u8>),
     /// No entry.
     Absent,
     /// An entry that is short, of another tag or whose hash does not match.
     Damaged,
 }
 
+impl Found {
+    fn as_slice(&self) -> Option<&[u8]> {
+        match self {
+            Found::Pending(blob) => Some(blob),
+            Found::Disk(bytes) => Some(&bytes[HEADER..]),
+            Found::Absent | Found::Damaged => None,
+        }
+    }
+}
+
 /// The entry named `name`: still in the writer's queue, or on disk.
 fn read(store: &Store, name: &str) -> Found {
-    if let Some(blob) = store.pending.lock().unwrap_or_else(|e| e.into_inner()).get(name) {
-        return Found::Blob(blob.clone());
+    if store.pending_count.load(Ordering::Acquire) > 0
+        && let Some(blob) = store.pending.lock().unwrap_or_else(|e| e.into_inner()).get(name)
+    {
+        return Found::Pending(blob.clone());
     }
     let Some(dir) = &store.entries else { return Found::Absent };
     let _zone = larp_tracy::zone!("pipeline blob: read");
@@ -563,7 +821,7 @@ fn read(store: &Store, name: &str) -> Found {
                 && &bytes[..8] == TAG
                 && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()) == (bytes.len() - HEADER) as u64
                 && bytes[16..HEADER] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16];
-            if whole { Found::Blob(Arc::from(&bytes[HEADER..])) } else { Found::Damaged }
+            if whole { Found::Disk(bytes) } else { Found::Damaged }
         }
     };
     COUNTS.read.add(began.elapsed());
@@ -700,62 +958,73 @@ fn pipeline_in<T>(
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
-    let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
-        Found::Blob(blob) => {
-            let created = Instant::now();
-            let made = {
-                let _call = call("load", name);
-                create(Some(&blob))
-            };
-            match made {
-                Ok(pso) => {
-                    let driver = created.elapsed();
-                    COUNTS.with_blob[kind].add(driver);
-                    note_in_play(true, driver);
-                    COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
-                    LOADED.fetch_add(1, Relaxed);
-                    crate::host::trail(|| {
-                        format!(
-                            "pipeline blobs: created {} from its blob in {:.1} ms",
-                            label_now(),
-                            began.elapsed().as_secs_f64() * 1e3
-                        )
-                    });
-                    return Ok(pso);
+    let read_result = store.map_or(Found::Absent, |store| read(store, name));
+    let (found, replace) = if let Some(blob) = read_result.as_slice() {
+        let created = Instant::now();
+        let made = {
+            let _call = call("load", name);
+            create(Some(blob))
+        };
+        match made {
+            Ok(pso) => {
+                let driver = created.elapsed();
+                COUNTS.with_blob[kind].add(driver);
+                note_in_play(true, driver);
+                COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
+                LOADED.fetch_add(1, Relaxed);
+                crate::host::trail(|| {
+                    format!(
+                        "pipeline blobs: created {} from its blob in {:.1} ms",
+                        label_now(),
+                        began.elapsed().as_secs_f64() * 1e3
+                    )
+                });
+                return Ok(pso);
+            }
+            Err(e) => {
+                if let Some(store) = store {
+                    store.unindex(name);
                 }
-                Err(e) => {
-                    let first = {
-                        let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
-                        let first = refused.is_empty();
-                        *refused.entry(e.code().0).or_default() += 1;
-                        first
-                    };
-                    if first {
-                        tracing::debug!(
-                            error = %e,
-                            "pipeline blobs: the host refused a cached blob (another driver, adapter or vkd3d-proton \
-                             build, or a damaged blob), the pipeline is made without it and its entry replaced; the \
-                             counts line has them by code"
-                        );
-                    }
-                    (format!("its blob refused: {e}"), true)
+                let first = {
+                    let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+                    let first = refused.is_empty();
+                    *refused.entry(e.code().0).or_default() += 1;
+                    first
+                };
+                if first {
+                    tracing::debug!(
+                        error = %e,
+                        "pipeline blobs: the host refused a cached blob (another driver, adapter or vkd3d-proton \
+                         build, or a damaged blob), the pipeline is made without it and its entry replaced; the \
+                         counts line has them by code"
+                    );
                 }
+                (format!("its blob refused: {e}"), true)
             }
         }
-        Found::Absent => {
-            COUNTS.absent.fetch_add(1, Relaxed);
-            ("no blob".to_owned(), false)
-        }
-        Found::Damaged => {
-            COUNTS.damaged.fetch_add(1, Relaxed);
-            ("its blob damaged".to_owned(), true)
+    } else {
+        match read_result {
+            Found::Absent => {
+                COUNTS.absent.fetch_add(1, Relaxed);
+                ("no blob".to_owned(), false)
+            }
+            Found::Damaged => {
+                if let Some(store) = store {
+                    store.unindex(name);
+                }
+                COUNTS.damaged.fetch_add(1, Relaxed);
+                ("its blob damaged".to_owned(), true)
+            }
+            Found::Pending(_) | Found::Disk(_) => unreachable!(),
         }
     };
+    let _permit = (!IN_PLAY_NOW.with(std::cell::Cell::get)).then(|| COMPILE_GATE.acquire());
     let created = Instant::now();
     let pso = {
         let _call = call("make", name);
         create(None)?
     };
+    drop(_permit);
     let driver = created.elapsed();
     COUNTS.without[kind].add(driver);
     note_in_play(false, driver);
@@ -803,7 +1072,15 @@ fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
 enum Job {
     /// An entry: written unless one is there already, or over it
     /// (`replace`: the one there was refused or damaged).
-    Entry { dir: PathBuf, pending: Arc<Pending>, name: String, blob: Arc<[u8]>, replace: bool },
+    Entry {
+        dir: PathBuf,
+        pending: Arc<Pending>,
+        pending_count: Arc<AtomicUsize>,
+        disk_index: Arc<DiskIndex>,
+        name: String,
+        blob: Arc<[u8]>,
+        replace: bool,
+    },
     /// The list of the title's creations, and the counts' line after it.
     Created,
 }
@@ -815,18 +1092,23 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     let Some(dir) = &store.entries else {
         let mut retained = store.retained.lock().unwrap_or_else(|e| e.into_inner());
         retain(&mut pending, &mut retained, name, blob, store.retained_cap);
+        store.pending_count.store(pending.len(), Ordering::Release);
         return;
     };
     pending.insert(name.to_owned(), blob.clone());
+    store.pending_count.store(pending.len(), Ordering::Release);
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
     if !send(Job::Entry {
         dir: dir.clone(),
         pending: store.pending.clone(),
+        pending_count: store.pending_count.clone(),
+        disk_index: store.disk_index.clone(),
         name: name.to_owned(),
         blob,
         replace,
     }) {
         pending.remove(name);
+        store.pending_count.store(pending.len(), Ordering::Release);
         COUNTS.queue.fetch_sub(1, Relaxed);
     }
 }
@@ -843,10 +1125,11 @@ pub(crate) fn queue_peak() -> u64 {
 }
 
 /// Removes a completed job's blob if a later job has not replaced it.
-fn forget(pending: &Pending, name: &str, blob: &Arc<[u8]>) {
+fn forget(pending: &Pending, pending_count: &AtomicUsize, name: &str, blob: &Arc<[u8]>) {
     let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
     if pending.get(name).is_some_and(|entry| Arc::ptr_eq(entry, blob)) {
         pending.remove(name);
+        pending_count.store(pending.len(), Ordering::Release);
     }
     COUNTS.queue.fetch_sub(1, Relaxed);
 }
@@ -865,9 +1148,14 @@ fn send(job: Job) -> bool {
             }
             for job in jobs {
                 match job {
-                    Job::Entry { dir, pending, name, blob, replace } => {
-                        write(&dir, &name, &blob, replace);
-                        forget(&pending, &name, &blob);
+                    Job::Entry { dir, pending, pending_count, disk_index, name, blob, replace } => {
+                        if write(&dir, &name, &blob, replace)
+                            && let Some(index) = disk_index.get()
+                            && let Some(key) = hex16(&name)
+                        {
+                            index.write().unwrap_or_else(|e| e.into_inner()).insert(key);
+                        }
+                        forget(&pending, &pending_count, &name, &blob);
                     }
                     Job::Created => {
                         save_created();
@@ -890,12 +1178,13 @@ fn send(job: Job) -> bool {
 }
 
 /// Writes the entry named `name` (the writer's thread): to a temporary
-/// name beside it, renamed over it when whole.
-fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
+/// name beside it, renamed over it when whole. Returns `true` if a complete
+/// file is present on disk after the call.
+fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) -> bool {
     let _zone = larp_tracy::zone!("pipeline blob: write");
     let path = path_of(dir, name);
     if !replace && path.is_file() {
-        return;
+        return true;
     }
     let began = Instant::now();
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
@@ -914,20 +1203,22 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
         Ok(()) => {
             COUNTS.written.fetch_add(1, Relaxed);
             COUNTS.written_bytes.fetch_add((HEADER + blob.len()) as u64, Relaxed);
+            true
         }
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
             if COUNTS.write_failed.fetch_add(1, Relaxed) == 0 {
                 tracing::warn!(error = %e, path = %path.display(), "pipeline blobs: an entry was not written");
             }
+            false
         }
     }
 }
 
 /// Called once a second by the host's sweep: at most
-/// every 20 s, when the title created pipelines the list lacks or
-/// entries were written since the last time, the writer appends to the
-/// list and says the counts.
+/// every 20 s, when the title created pipelines the list lacks, entries were
+/// written since the last time, or the warm manifest has unsaved entries, the
+/// writer appends to the list, flushes the manifest, and says the counts.
 pub(crate) fn save_soon() {
     static LAST: AtomicU64 = AtomicU64::new(0);
     static WRITTEN: AtomicU64 = AtomicU64::new(0);
@@ -936,12 +1227,22 @@ pub(crate) fn save_soon() {
         return;
     }
     let written = COUNTS.written.load(Relaxed);
-    if !super::created::waiting() && WRITTEN.load(Relaxed) == written {
+    if !super::created::waiting() && WRITTEN.load(Relaxed) == written && !super::manifest::is_dirty() {
         return;
     }
     LAST.store(now, Relaxed);
     WRITTEN.store(written, Relaxed);
     send(Job::Created);
+}
+
+/// Asynchronously flushes the warm manifest (and any pending creation list
+/// additions) via the writer thread when the startup hold completes, so a
+/// newly built manifest is persisted even if no new blobs were written or the
+/// process exits before a periodic save.
+pub(crate) fn flush_manifest_if_dirty() {
+    if super::manifest::is_dirty() {
+        send(Job::Created);
+    }
 }
 
 /// At the end (`end_title`): waits up to 2 s for the

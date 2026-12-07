@@ -519,3 +519,77 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     assert_eq!(in_play_counts(), (from_blob, compiled));
 }
+
+#[test]
+fn disk_index_finds_valid_blobs_ignores_short_and_tmp_and_updates_on_write_and_damage() {
+    const PSO_B: &str = "fedcba9876543210fedcba9876543210";
+    let scratch = Scratch::new();
+    let driver = Driver::default();
+
+    let first = disk(&scratch.0, A);
+    driver.request(&first, BLOB_A, false);
+    driver.assert_calls(&[Call::Compiled]);
+    await_persistence(&first, BLOB_A);
+
+    // Plant a too-short file and a `.tmp` file in the same bucket; neither may enter the index.
+    let dir = first.entries.as_deref().unwrap();
+    let short_path = path_of(dir, PSO_B);
+    fs::create_dir_all(short_path.parent().unwrap()).unwrap();
+    fs::write(&short_path, b"short").unwrap();
+    let tmp_path = path_of(dir, PSO).with_extension("999.tmp");
+    fs::write(&tmp_path, [header(BLOB_A).as_slice(), BLOB_A].concat()).unwrap();
+    drop(first);
+
+    let store = disk(&scratch.0, A);
+    store.prime_disk_index();
+    let pso_key = hex16(PSO).unwrap();
+    let pso_b_key = hex16(PSO_B).unwrap();
+    assert!(store.on_disk(PSO));
+    assert!(store.on_disk_bytes(&pso_key));
+    assert!(!store.on_disk(PSO_B), "short file must not be indexed");
+    assert!(!store.on_disk_bytes(&pso_b_key));
+
+    // Corrupting the file and reading it through `pipeline_in` removes it from the
+    // index and repairs it via the writer, after which the index contains it again.
+    let path = entry(&store);
+    let mut broken = fs::read(&path).unwrap();
+    broken[HEADER] ^= 1;
+    fs::write(&path, broken).unwrap();
+    driver.request(&store, BLOB_A, false);
+    driver.assert_calls(&[Call::Compiled]);
+    await_persistence(&store, BLOB_A);
+    assert!(store.on_disk(PSO));
+    assert!(store.on_disk_bytes(&pso_key));
+}
+
+#[test]
+fn compile_gate_bounds_concurrent_cold_compiles() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let gate = CompileGate::new();
+    gate.set_limit(2);
+    let active = AtomicUsize::new(0);
+    let peak = AtomicUsize::new(0);
+    let reached_limit = std::sync::Barrier::new(2);
+
+    std::thread::scope(|s| {
+        for i in 0..6 {
+            let gate = &gate;
+            let active = &active;
+            let peak = &peak;
+            let reached_limit = &reached_limit;
+            s.spawn(move || {
+                let _permit = gate.acquire();
+                let now = active.fetch_add(1, SeqCst) + 1;
+                peak.fetch_max(now, SeqCst);
+                if i < 2 {
+                    reached_limit.wait();
+                }
+                std::thread::sleep(Duration::from_millis(10));
+                active.fetch_sub(1, SeqCst);
+            });
+        }
+    });
+    assert_eq!(active.load(SeqCst), 0);
+    assert_eq!(peak.load(SeqCst), 2, "concurrent cold compiles must stay within the gate limit");
+}
