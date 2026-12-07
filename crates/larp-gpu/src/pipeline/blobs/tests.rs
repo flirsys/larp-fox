@@ -716,9 +716,11 @@ fn concurrent_reader_cannot_miss_pending_blob_during_keep_publication() {
 
 #[test]
 fn requested_worker_compile_bypasses_held_compile_gate_and_urgent_wake_unblocks_waiter() {
+    static URGENT: AtomicBool = AtomicBool::new(false);
+    URGENT.store(false, Ordering::SeqCst);
+
     let gate = CompileGate::new();
     gate.set_limit(1);
-    let urgent = AtomicU8::new(0);
     let (held_tx, held_rx) = std::sync::mpsc::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
 
@@ -734,39 +736,44 @@ fn requested_worker_compile_bypasses_held_compile_gate_and_urgent_wake_unblocks_
 
         // Worker 2 pops an already-asked (`REQUESTED`) pipeline and must
         // bypass the held permit immediately without waiting.
-        let requested_done = s.spawn(|| {
-            let permit = gate.acquire_unless(|| true);
-            assert!(permit.is_none(), "bypassed acquire must not consume a permit");
+        let req_gate = &gate;
+        let requested_done = s.spawn(move || {
+            with_compile_gate_bypass(true, None, || {
+                let permit = req_gate.acquire_unless(compile_gate_bypassed);
+                assert!(permit.is_none(), "bypassed acquire must not consume a permit");
+            });
         });
         requested_done.join().unwrap();
 
         // Worker 3 started as a background compile and blocked on the gate;
-        // once a draw boosts its urgent flag and notifies the gate, it must
+        // once a draw marks its urgent flag and notifies the gate, it must
         // wake and bypass immediately while Worker 1 still holds the permit.
         let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
         let (unblocked_tx, unblocked_rx) = std::sync::mpsc::channel();
         let boosted_gate = &gate;
-        let boosted_urgent = &urgent;
         let boosted = s.spawn(move || {
-            waiting_tx.send(()).unwrap();
-            let permit = boosted_gate.acquire_unless(|| boosted_urgent.load(Ordering::Acquire) == 1);
-            assert!(permit.is_none(), "boosted waiter must bypass without consuming a permit");
-            unblocked_tx.send(()).unwrap();
+            with_compile_gate_bypass(false, Some(&URGENT), || {
+                waiting_tx.send(()).unwrap();
+                let permit = boosted_gate.acquire_unless(compile_gate_bypassed);
+                assert!(permit.is_none(), "urgent waiter must bypass without consuming a permit");
+                unblocked_tx.send(()).unwrap();
+            });
         });
         waiting_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        // Wait until Worker 3 is waiting on the gate (cannot finish while urgent==0).
+        // Wait until Worker 3 is waiting on the gate (cannot finish while urgent==false).
         assert!(unblocked_rx.recv_timeout(Duration::from_millis(20)).is_err());
 
-        urgent.store(1, Ordering::Release);
+        URGENT.store(true, Ordering::Release);
         gate.notify_all();
         unblocked_rx
             .recv_timeout(Duration::from_secs(5))
-            .expect("boosted worker must unblock while background permit is still held");
+            .expect("urgent worker must unblock while background permit is still held");
         boosted.join().unwrap();
 
         release_tx.send(()).unwrap();
         bg.join().unwrap();
     });
+    URGENT.store(false, Ordering::SeqCst);
     assert_eq!(gate.state.lock().unwrap().0, 0, "all permits released");
 }
 
@@ -819,21 +826,22 @@ fn release_disk_index_frees_index_and_falls_back_to_metadata() {
 
 #[test]
 fn with_compile_gate_bypass_and_predicate_honor_bypass_now_and_urgent_flag() {
-    static URGENT: AtomicU8 = AtomicU8::new(0);
+    static URGENT: AtomicBool = AtomicBool::new(false);
     assert!(!compile_gate_bypassed());
 
     // `bypass_now = true` bypasses immediately without needing the urgent flag.
-    with_compile_gate_bypass(true, None, 1, || {
+    with_compile_gate_bypass(true, None, || {
         assert!(compile_gate_bypassed());
     });
     assert!(!compile_gate_bypassed(), "bypass_now must be restored on scope exit");
 
     // `bypass_now = false` with an urgent flag transitions dynamically when raised.
-    URGENT.store(0, Ordering::SeqCst);
-    with_compile_gate_bypass(false, Some(&URGENT), 2, || {
+    URGENT.store(false, Ordering::SeqCst);
+    with_compile_gate_bypass(false, Some(&URGENT), || {
         assert!(!compile_gate_bypassed());
-        URGENT.store(2, Ordering::SeqCst);
+        URGENT.store(true, Ordering::SeqCst);
         assert!(compile_gate_bypassed());
     });
+    URGENT.store(false, Ordering::SeqCst);
     assert!(!compile_gate_bypassed(), "urgent_flag must be restored on scope exit");
 }

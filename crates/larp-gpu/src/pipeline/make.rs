@@ -2158,6 +2158,9 @@ fn workers() -> bool {
                             WORKERS.fetch_sub(1, Ordering::Relaxed);
                             return;
                         }
+                        if let Some(flag) = WORKER_URGENT.get(i) {
+                            flag.store(false, Ordering::Release);
+                        }
                         let asked = Instant::now();
                         let p = next(i);
                         // A draw asked for it before this worker took it: a
@@ -2180,17 +2183,30 @@ fn workers() -> bool {
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
                         {
+                            // Cleared after `_making` drops (declaration order
+                            // drops `_making` first, then `_clear_urgent`), so
+                            // `p.maker` is cleared before `WORKER_URGENT[i]`.
+                            struct ClearUrgent(Option<&'static AtomicBool>);
+                            impl Drop for ClearUrgent {
+                                fn drop(&mut self) {
+                                    if let Some(flag) = self.0 {
+                                        flag.store(false, Ordering::Release);
+                                    }
+                                }
+                            }
+                            let urgent = WORKER_URGENT.get(i);
+                            let _clear_urgent = ClearUrgent(urgent);
                             // Cleared however `make` ends: no stale maker
                             // for a waiter to raise.
                             let _making = Making::new(&p.maker, worker_id(i));
                             // A draw-requested pipeline (either already asked
-                            // when popped, or boosted mid-wait while blocked
-                            // in `COMPILE_GATE`) bypasses the background
-                            // cold-compile gate.
+                            // when popped, or marked urgent mid-wait while
+                            // blocked in `COMPILE_GATE`) bypasses the
+                            // background cold-compile gate independently of
+                            // whether `DuplicateHandle` succeeded.
                             super::blobs::with_compile_gate_bypass(
                                 p.asked.load(Ordering::Relaxed) != u64::MAX,
-                                BOOSTED.get(i),
-                                BOOST_RAISED,
+                                urgent,
                                 || p.make(),
                             );
                         }
@@ -2264,6 +2280,12 @@ const BOOST_RAISED: u8 = 2;
 /// ([`after_made`]). Set and cleared only under the worker's lock
 /// ([`PRIORITY_LOCKS`]); read without it only to skip taking it.
 static BOOSTED: [AtomicU8; BOOSTABLE] = [const { AtomicU8::new(BOOST_NONE) }; BOOSTABLE];
+
+/// Per-worker urgent compile-gate bypass flags, set by [`boost_maker`]
+/// independently of [`WORKER_HANDLES`] / priority boosting so a failed
+/// `DuplicateHandle` never leaves a mid-wait requested pipeline stuck in
+/// `COMPILE_GATE`.
+static WORKER_URGENT: [AtomicBool; BOOSTABLE] = [const { AtomicBool::new(false) }; BOOSTABLE];
 
 /// Taken around each change of worker `i`'s priority and of its mark in
 /// [`BOOSTED`], by the worker and by the threads that raise it: every
@@ -2419,12 +2441,31 @@ fn boost_maker_in(p: &Pending, locks: &[Mutex<()>], marks: &[AtomicU8], raise: i
     raise_marked(lock, mark, || target() == Some(i), || raise(i))
 }
 
+/// Marks the worker making `p` as urgent for `COMPILE_GATE` and wakes the
+/// gate once, independently of whether `DuplicateHandle` / thread-priority
+/// boosting succeeded.
+fn mark_worker_urgent_in(p: &Pending, urgent: &[AtomicBool], wake: impl FnOnce()) -> bool {
+    let Some(i) = boost_target(p.maker.load(Ordering::SeqCst), p.made.get().is_some()) else {
+        return false;
+    };
+    let Some(flag) = urgent.get(i) else { return false };
+    if !flag.swap(true, Ordering::Release) {
+        wake();
+        return true;
+    }
+    false
+}
+
 /// Raises the worker making `p` to normal priority, for a thread that waits
 /// for it: a below-normal worker is otherwise preempted by the title's own
 /// threads while the title's render thread waits on it (priority
 /// inversion). Once per worker until it sets itself back ([`after_made`]);
 /// never one that is done with `p` ([`boost_maker_in`]).
 fn boost_maker(p: &Pending) {
+    // Always wake `COMPILE_GATE` independently of `WORKER_HANDLES[i]` /
+    // `SetThreadPriority`, so a failed `DuplicateHandle` never leaves a
+    // draw-requested pipeline waiting behind background warmup compiles.
+    mark_worker_urgent_in(p, &WORKER_URGENT, super::blobs::wake_compile_gate);
     let raised = boost_maker_in(p, &PRIORITY_LOCKS, &BOOSTED, |i| {
         let handle = WORKER_HANDLES[i].load(Ordering::Acquire);
         // SAFETY: a handle of ours with the right to set the priority, never closed.
@@ -2436,7 +2477,6 @@ fn boost_maker(p: &Pending) {
     });
     if raised {
         BOOSTS.fetch_add(1, Ordering::Relaxed);
-        super::blobs::wake_compile_gate();
     }
 }
 
@@ -2875,6 +2915,38 @@ mod tests {
         let made = pending("pixel", "listed-made");
         let _ = made.made.set(None);
         assert!(!try_mark_warmed_unasked(&made));
+    }
+
+    #[test]
+    fn a_failed_priority_handle_still_wakes_compile_gate_for_mid_wait_draw() {
+        let locks = [const { Mutex::new(()) }; 4];
+        let marks = [const { AtomicU8::new(BOOST_NONE) }; 4];
+        let urgent = [const { AtomicBool::new(false) }; 4];
+        let p = pending("compute", "mid-wait-no-handle");
+        p.maker.store(worker_id(2), Ordering::Release);
+
+        // Priority boost fails (e.g. `DuplicateHandle` returned 0 -> `WORKER_HANDLES[2] == 0`),
+        // leaving `marks[2] == BOOST_NONE`.
+        assert!(!boost_maker_in(&p, &locks, &marks, |_| false));
+        assert_eq!(marks[2].load(Ordering::SeqCst), BOOST_NONE);
+
+        // `mark_worker_urgent_in` still marks worker 2 urgent and wakes the
+        // compile gate once, completely independently of `WORKER_HANDLES`.
+        let mut wakes = 0;
+        assert!(mark_worker_urgent_in(&p, &urgent, || wakes += 1));
+        assert!(urgent[2].load(Ordering::Acquire));
+        assert_eq!(wakes, 1);
+
+        // Second wait on the same worker does not re-wake unnecessarily.
+        assert!(!mark_worker_urgent_in(&p, &urgent, || wakes += 1));
+        assert_eq!(wakes, 1);
+
+        // Once the pipeline is finished, no worker is marked or woken.
+        let _ = p.made.set(None);
+        urgent[2].store(false, Ordering::Release);
+        assert!(!mark_worker_urgent_in(&p, &urgent, || wakes += 1));
+        assert!(!urgent[2].load(Ordering::Acquire));
+        assert_eq!(wakes, 1);
     }
 
     #[test]

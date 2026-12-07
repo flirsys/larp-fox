@@ -42,7 +42,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::{self, Relaxed}};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{self, Relaxed}};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
@@ -809,12 +809,13 @@ thread_local! {
     /// This thread is making a pipeline a title thread waited for
     /// ([`in_play`]).
     static IN_PLAY_NOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Compile-gate bypass state for worker threads: `(bypass_now, urgent_flag,
-    /// urgent_value)`. `bypass_now` is set when a worker pops an already-asked
-    /// (`REQUESTED`) pipeline; `urgent_flag` references the worker's static
-    /// boost slot so a waiting draw can wake a worker blocked in `COMPILE_GATE`.
-    static COMPILE_BYPASS: std::cell::Cell<(bool, Option<&'static AtomicU8>, u8)> =
-        const { std::cell::Cell::new((false, None, 0)) };
+    /// Compile-gate bypass state for worker threads: `(bypass_now, urgent_flag)`.
+    /// `bypass_now` is set when a worker pops an already-asked (`REQUESTED`)
+    /// pipeline; `urgent_flag` references the worker's static urgent slot so a
+    /// waiting draw can wake a worker blocked in `COMPILE_GATE` independently
+    /// of thread-priority handle duplication.
+    static COMPILE_BYPASS: std::cell::Cell<(bool, Option<&'static AtomicBool>)> =
+        const { std::cell::Cell::new((false, None)) };
     /// The name of the pipeline [`pipeline`] was last asked for on this
     /// thread ([`take_last_name`]).
     static LAST_NAME: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
@@ -886,27 +887,26 @@ fn compile_gate_bypassed() -> bool {
     if IN_PLAY_NOW.with(std::cell::Cell::get) {
         return true;
     }
-    let (bypass_now, flag, urgent_val) = COMPILE_BYPASS.with(std::cell::Cell::get);
-    bypass_now || flag.is_some_and(|f| f.load(Ordering::Acquire) == urgent_val)
+    let (bypass_now, flag) = COMPILE_BYPASS.with(std::cell::Cell::get);
+    bypass_now || flag.is_some_and(|f| f.load(Ordering::Acquire))
 }
 
 /// Runs `f` allowing cold compiles (`create(None)`) to bypass [`COMPILE_GATE`]
 /// immediately when `bypass_now` is true (a `REQUESTED` pipeline) or
-/// dynamically if `urgent_flag` reaches `urgent_val` while waiting (a draw
-/// boosted this worker mid-wait).
+/// dynamically if `urgent_flag` becomes true while waiting (a draw asked for
+/// this worker's pipeline mid-wait).
 pub(crate) fn with_compile_gate_bypass<R>(
     bypass_now: bool,
-    urgent_flag: Option<&'static AtomicU8>,
-    urgent_val: u8,
+    urgent_flag: Option<&'static AtomicBool>,
     f: impl FnOnce() -> R,
 ) -> R {
-    struct Restore((bool, Option<&'static AtomicU8>, u8));
+    struct Restore((bool, Option<&'static AtomicBool>));
     impl Drop for Restore {
         fn drop(&mut self) {
             COMPILE_BYPASS.with(|c| c.set(self.0));
         }
     }
-    let prev = COMPILE_BYPASS.with(|c| c.replace((bypass_now, urgent_flag, urgent_val)));
+    let prev = COMPILE_BYPASS.with(|c| c.replace((bypass_now, urgent_flag)));
     let _restore = Restore(prev);
     f()
 }
