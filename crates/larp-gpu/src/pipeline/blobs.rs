@@ -42,7 +42,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{self, Relaxed}};
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering::{self, Relaxed}};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
@@ -116,13 +116,29 @@ impl CompileGate {
         self.cv.notify_all();
     }
 
+    #[cfg(test)]
     fn acquire(&self) -> CompilePermit<'_> {
+        self.acquire_unless(|| false).expect("unconditional acquire always returns a permit")
+    }
+
+    fn acquire_unless(&self, bypass: impl Fn() -> bool) -> Option<CompilePermit<'_>> {
+        if bypass() {
+            return None;
+        }
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         while state.0 >= state.1 {
+            if bypass() {
+                return None;
+            }
             state = self.cv.wait(state).unwrap_or_else(|e| e.into_inner());
         }
         state.0 += 1;
-        CompilePermit(self)
+        Some(CompilePermit(self))
+    }
+
+    fn notify_all(&self) {
+        let _state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.cv.notify_all();
     }
 }
 
@@ -139,10 +155,16 @@ impl Drop for CompilePermit<'_> {
 static COMPILE_GATE: CompileGate = CompileGate::new();
 
 /// Sets the maximum number of concurrent background cold driver compiles
-/// (`create(None)`). In-play title waits bypass this gate so draws never stall
-/// behind background warmup compiles.
+/// (`create(None)`). In-play title waits and draw-requested worker compiles
+/// bypass this gate so draws never stall behind background warmup compiles.
 pub(crate) fn set_compile_limit(limit: usize) {
     COMPILE_GATE.set_limit(limit);
+}
+
+/// Wakes workers waiting in [`COMPILE_GATE`] so one boosted by a waiting draw
+/// can observe its raised flag and bypass the gate immediately.
+pub(crate) fn wake_compile_gate() {
+    COMPILE_GATE.notify_all();
 }
 
 #[inline]
@@ -706,6 +728,12 @@ thread_local! {
     /// This thread is making a pipeline a title thread waited for
     /// ([`in_play`]).
     static IN_PLAY_NOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Compile-gate bypass state for worker threads: `(bypass_now, urgent_flag,
+    /// urgent_value)`. `bypass_now` is set when a worker pops an already-asked
+    /// (`REQUESTED`) pipeline; `urgent_flag` references the worker's static
+    /// boost slot so a waiting draw can wake a worker blocked in `COMPILE_GATE`.
+    static COMPILE_BYPASS: std::cell::Cell<(bool, Option<&'static AtomicU8>, u8)> =
+        const { std::cell::Cell::new((false, None, 0)) };
     /// The name of the pipeline [`pipeline`] was last asked for on this
     /// thread ([`take_last_name`]).
     static LAST_NAME: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
@@ -762,6 +790,35 @@ pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, 
 /// another way.
 pub(crate) fn passed_over() -> bool {
     WARMING.get().1
+}
+
+fn compile_gate_bypassed() -> bool {
+    if IN_PLAY_NOW.with(std::cell::Cell::get) {
+        return true;
+    }
+    let (bypass_now, flag, urgent_val) = COMPILE_BYPASS.with(std::cell::Cell::get);
+    bypass_now || flag.is_some_and(|f| f.load(Ordering::Acquire) == urgent_val)
+}
+
+/// Runs `f` allowing cold compiles (`create(None)`) to bypass [`COMPILE_GATE`]
+/// immediately when `bypass_now` is true (a `REQUESTED` pipeline) or
+/// dynamically if `urgent_flag` reaches `urgent_val` while waiting (a draw
+/// boosted this worker mid-wait).
+pub(crate) fn with_compile_gate_bypass<R>(
+    bypass_now: bool,
+    urgent_flag: Option<&'static AtomicU8>,
+    urgent_val: u8,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore((bool, Option<&'static AtomicU8>, u8));
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            COMPILE_BYPASS.with(|c| c.set(self.0));
+        }
+    }
+    let prev = COMPILE_BYPASS.with(|c| c.replace((bypass_now, urgent_flag, urgent_val)));
+    let _restore = Restore(prev);
+    f()
 }
 
 /// Runs `f` counting the pipelines it creates as in play: made by a title
@@ -839,7 +896,17 @@ fn read(store: &Store, name: &str) -> Found {
                 && &bytes[..8] == TAG
                 && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()) == (bytes.len() - HEADER) as u64
                 && bytes[16..HEADER] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16];
-            if whole { Found::Disk(bytes) } else { Found::Damaged }
+            if whole {
+                if let Some(index) = store.disk_index.get()
+                    && let Some(key) = hex16(name)
+                    && !index.read().unwrap_or_else(|e| e.into_inner()).contains(&key)
+                {
+                    index.write().unwrap_or_else(|e| e.into_inner()).insert(key);
+                }
+                Found::Disk(bytes)
+            } else {
+                Found::Damaged
+            }
         }
     };
     COUNTS.read.add(began.elapsed());
@@ -947,8 +1014,9 @@ pub(crate) fn in_play_counts() -> (InPlay, InPlay) {
 static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
 
 /// Pipelines not created because their entry was there ([`unless_on_disk`])
-/// and nothing asked for them: counted by `super::make` once released, so one
-/// a draw asked for meanwhile, and that is made after all, is not counted.
+/// and nothing asked for them: counted by `super::make` either once released
+/// by `Pending::make` (so one a draw asked for meanwhile is not counted) or
+/// when fast-skipped directly under `QUEUE` during startup (`try_fast_skip_listed`).
 pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
@@ -1036,7 +1104,7 @@ fn pipeline_in<T>(
             Found::Pending(_) | Found::Disk(_) => unreachable!(),
         }
     };
-    let _permit = (!IN_PLAY_NOW.with(std::cell::Cell::get)).then(|| COMPILE_GATE.acquire());
+    let _permit = COMPILE_GATE.acquire_unless(compile_gate_bypassed);
     let created = Instant::now();
     let pso = {
         let _call = call("make", name);

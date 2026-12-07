@@ -1504,7 +1504,7 @@ fn try_fast_skip_listed(p: &Pending) -> bool {
     if !try_mark_warmed_unasked(p) {
         return false;
     }
-    FINISHED.fetch_add(1, Ordering::Relaxed);
+    FAST_SKIPPED.fetch_add(1, Ordering::Relaxed);
     super::blobs::PASSED_OVER.fetch_add(1, Ordering::Relaxed);
     super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
     true
@@ -1682,6 +1682,10 @@ pub fn wait_until_all_made() {
 /// Pipelines made of those ever queued (by workers and by title threads).
 static FINISHED: AtomicU64 = AtomicU64::new(0);
 
+/// Non-resident warm-manifest pipelines fast-skipped directly during startup
+/// without entering `QUEUE` ([`try_fast_skip_listed`]).
+static FAST_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
 /// One left the queue made.
 fn finished() {
     FINISHED.fetch_add(1, Ordering::Relaxed);
@@ -1747,6 +1751,7 @@ fn progress() {
                     let secs = |ns: &AtomicU64| ns.load(Ordering::Relaxed) as f64 / 1e9;
                     tracing::info!(
                         made,
+                        fast_skipped = FAST_SKIPPED.load(Ordering::Relaxed),
                         resident_graphics = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
                         loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
                         skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
@@ -2171,7 +2176,16 @@ fn workers() -> bool {
                             // Cleared however `make` ends: no stale maker
                             // for a waiter to raise.
                             let _making = Making::new(&p.maker, worker_id(i));
-                            p.make();
+                            // A draw-requested pipeline (either already asked
+                            // when popped, or boosted mid-wait while blocked
+                            // in `COMPILE_GATE`) bypasses the background
+                            // cold-compile gate.
+                            super::blobs::with_compile_gate_bypass(
+                                p.asked.load(Ordering::Relaxed) != u64::MAX,
+                                BOOSTED.get(i),
+                                BOOST_RAISED,
+                                || p.make(),
+                            );
                         }
                         BUSY.fetch_sub(1, Ordering::Relaxed);
                         // Raised by a waiter: only the worker sets itself
@@ -2415,6 +2429,7 @@ fn boost_maker(p: &Pending) {
     });
     if raised {
         BOOSTS.fetch_add(1, Ordering::Relaxed);
+        super::blobs::wake_compile_gate();
     }
 }
 

@@ -713,3 +713,80 @@ fn concurrent_reader_cannot_miss_pending_blob_during_keep_publication() {
         }
     }
 }
+
+#[test]
+fn requested_worker_compile_bypasses_held_compile_gate_and_urgent_wake_unblocks_waiter() {
+    let gate = CompileGate::new();
+    gate.set_limit(1);
+    let urgent = AtomicU8::new(0);
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+    std::thread::scope(|s| {
+        // Worker 1 holds the single background compile permit.
+        let bg_gate = &gate;
+        let bg = s.spawn(move || {
+            let _permit = bg_gate.acquire();
+            held_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Worker 2 pops an already-asked (`REQUESTED`) pipeline and must
+        // bypass the held permit immediately without waiting.
+        let requested_done = s.spawn(|| {
+            let permit = gate.acquire_unless(|| true);
+            assert!(permit.is_none(), "bypassed acquire must not consume a permit");
+        });
+        requested_done.join().unwrap();
+
+        // Worker 3 started as a background compile and blocked on the gate;
+        // once a draw boosts its urgent flag and notifies the gate, it must
+        // wake and bypass immediately while Worker 1 still holds the permit.
+        let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+        let (unblocked_tx, unblocked_rx) = std::sync::mpsc::channel();
+        let boosted_gate = &gate;
+        let boosted_urgent = &urgent;
+        let boosted = s.spawn(move || {
+            waiting_tx.send(()).unwrap();
+            let permit = boosted_gate.acquire_unless(|| boosted_urgent.load(Ordering::Acquire) == 1);
+            assert!(permit.is_none(), "boosted waiter must bypass without consuming a permit");
+            unblocked_tx.send(()).unwrap();
+        });
+        waiting_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Wait until Worker 3 is waiting on the gate (cannot finish while urgent==0).
+        assert!(unblocked_rx.recv_timeout(Duration::from_millis(20)).is_err());
+
+        urgent.store(1, Ordering::Release);
+        gate.notify_all();
+        unblocked_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("boosted worker must unblock while background permit is still held");
+        boosted.join().unwrap();
+
+        release_tx.send(()).unwrap();
+        bg.join().unwrap();
+    });
+    assert_eq!(gate.state.lock().unwrap().0, 0, "all permits released");
+}
+
+#[test]
+fn verified_disk_read_self_heals_missing_disk_index_entry() {
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    // Prime while empty (simulating a write that raced the initial scan).
+    store.prime_disk_index();
+    let pso_key = hex16(PSO).unwrap();
+    assert!(!store.on_disk(PSO));
+    assert!(!store.on_disk_bytes(&pso_key));
+
+    // Plant a valid blob file directly on disk behind the primed index.
+    assert!(write(store.entries.as_deref().unwrap(), PSO, BLOB_A, false));
+    assert!(!store.on_disk(PSO), "blind snapshot does not see the file yet");
+
+    // A verified disk read self-heals the index entry.
+    let found = read(&store, PSO);
+    assert_eq!(found.as_slice(), Some(BLOB_A));
+    assert!(store.on_disk(PSO));
+    assert!(store.on_disk_bytes(&pso_key));
+}
