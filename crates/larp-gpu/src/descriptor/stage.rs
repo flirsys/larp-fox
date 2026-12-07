@@ -2638,6 +2638,7 @@ mod tests {
             stamp: 0,
             met: AtomicBool::new(false),
             resolved: None,
+            is_texture: false,
             texture: None,
             used: AtomicU64::new(0),
         })
