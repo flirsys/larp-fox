@@ -42,7 +42,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering::{self, Relaxed}};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::{self, Relaxed}};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
@@ -92,7 +92,76 @@ enum Scope<'a> {
 }
 
 type Pending = Mutex<HashMap<String, Arc<[u8]>>>;
-type DiskIndex = OnceLock<RwLock<HashSet<[u8; 16]>>>;
+
+/// Startup-only snapshot of valid on-disk blob keys (`[u8; 16]`), populated
+/// once by [`Store::prime_disk_index`] and released via
+/// [`Store::release_disk_index`] when the startup menu hold ends so zero index
+/// memory is retained during gameplay.
+struct DiskIndex {
+    active: AtomicBool,
+    entries: RwLock<Option<HashSet<[u8; 16]>>>,
+}
+
+impl DiskIndex {
+    fn new() -> Self {
+        Self { active: AtomicBool::new(false), entries: RwLock::new(None) }
+    }
+
+    fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+
+    fn publish(&self, set: HashSet<[u8; 16]>) -> bool {
+        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
+        if guard.is_some() {
+            return false;
+        }
+        *guard = Some(set);
+        self.active.store(true, Ordering::Release);
+        true
+    }
+
+    fn release(&self) -> Option<(usize, usize)> {
+        if !self.active.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
+        guard.take().map(|set| (set.len(), set.capacity()))
+    }
+
+    fn contains(&self, key: &[u8; 16]) -> Option<bool> {
+        if !self.is_active() {
+            return None;
+        }
+        let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map(|set| set.contains(key))
+    }
+
+    fn insert_if_active(&self, key: [u8; 16]) {
+        if !self.is_active() {
+            return;
+        }
+        let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_none_or(|set| set.contains(&key)) {
+            return;
+        }
+        drop(guard);
+        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(set) = guard.as_mut() {
+            set.insert(key);
+        }
+    }
+
+    fn remove_if_active(&self, key: &[u8; 16]) {
+        if !self.is_active() {
+            return;
+        }
+        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(set) = guard.as_mut() {
+            set.remove(key);
+        }
+    }
+}
 
 /// Bounds concurrent background cold D3D12 driver compiles (`create(None)`),
 /// each of which can allocate ~400-600 MB working set inside the driver.
@@ -302,7 +371,7 @@ impl Store {
             entries,
             pending: Arc::default(),
             pending_count: Arc::new(AtomicUsize::new(0)),
-            disk_index: Arc::new(OnceLock::new()),
+            disk_index: Arc::new(DiskIndex::new()),
             retained: Mutex::default(),
             retained_cap,
             #[cfg(test)]
@@ -318,7 +387,7 @@ impl Store {
     /// file type and length straight from `WIN32_FIND_DATAW` without opening
     /// each file.
     fn prime_disk_index(&self) {
-        if self.disk_index.get().is_some() {
+        if self.disk_index.is_active() {
             return;
         }
         let Some(dir) = &self.entries else { return };
@@ -338,7 +407,7 @@ impl Store {
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let _ = self.disk_index.set(RwLock::new(HashSet::new()));
+                let _ = self.disk_index.publish(HashSet::new());
                 return;
             }
             Err(e) => {
@@ -399,9 +468,12 @@ impl Store {
             set.extend(chunk);
         }
         let count = set.len();
-        if self.disk_index.set(RwLock::new(set)).is_ok() {
+        let capacity = set.capacity();
+        if self.disk_index.publish(set) {
             tracing::info!(
                 blobs = count,
+                capacity,
+                approx_kb = (capacity.next_power_of_two() * 17) / 1024,
                 buckets = buckets.len(),
                 ms = began.elapsed().as_millis() as u64,
                 "pipeline blobs: indexed on-disk entries"
@@ -409,11 +481,20 @@ impl Store {
         }
     }
 
+    fn release_disk_index(&self) {
+        if let Some((blobs, capacity)) = self.disk_index.release() {
+            tracing::info!(
+                blobs,
+                capacity,
+                approx_kb = (capacity.next_power_of_two() * 17) / 1024,
+                "pipeline blobs: released startup on-disk index"
+            );
+        }
+    }
+
     fn unindex(&self, name: &str) {
-        if let Some(index) = self.disk_index.get()
-            && let Some(key) = hex16(name)
-        {
-            index.write().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        if let Some(key) = hex16(name) {
+            self.disk_index.remove_if_active(&key);
         }
     }
 
@@ -423,10 +504,10 @@ impl Store {
         {
             return true;
         }
-        if let Some(index) = self.disk_index.get()
-            && let Some(key) = hex16(name)
+        if let Some(key) = hex16(name)
+            && let Some(present) = self.disk_index.contains(&key)
         {
-            return index.read().unwrap_or_else(|e| e.into_inner()).contains(&key);
+            return present;
         }
         self.entries.as_ref().is_some_and(|dir| {
             std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
@@ -441,8 +522,8 @@ impl Store {
                 return true;
             }
         }
-        if let Some(index) = self.disk_index.get() {
-            return index.read().unwrap_or_else(|e| e.into_inner()).contains(key);
+        if let Some(present) = self.disk_index.contains(key) {
+            return present;
         }
         self.entries.as_ref().is_some_and(|dir| {
             let buf = hex16_buf(key);
@@ -761,9 +842,18 @@ pub(crate) fn prime_on_disk_index() {
     }
 }
 
-/// Whether the in-memory on-disk blob index has been populated for this run.
+/// Releases the startup on-disk blob index once the menu hold finishes so
+/// zero index memory is retained during gameplay (subsequent `on_disk` checks
+/// fall back to `std::fs::metadata`).
+pub(crate) fn release_on_disk_index() {
+    if let Some(store) = store() {
+        store.release_disk_index();
+    }
+}
+
+/// Whether the in-memory on-disk blob index is currently populated and active.
 pub(crate) fn is_disk_index_primed() -> bool {
-    store().is_some_and(|store| store.disk_index.get().is_some())
+    store().is_some_and(|store| store.disk_index.is_active())
 }
 
 /// Whether the blob named by `key` (the 16-byte binary form of a 32-hex blob
@@ -897,11 +987,8 @@ fn read(store: &Store, name: &str) -> Found {
                 && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()) == (bytes.len() - HEADER) as u64
                 && bytes[16..HEADER] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16];
             if whole {
-                if let Some(index) = store.disk_index.get()
-                    && let Some(key) = hex16(name)
-                    && !index.read().unwrap_or_else(|e| e.into_inner()).contains(&key)
-                {
-                    index.write().unwrap_or_else(|e| e.into_inner()).insert(key);
+                if let Some(key) = hex16(name) {
+                    store.disk_index.insert_if_active(key);
                 }
                 Found::Disk(bytes)
             } else {
@@ -1254,10 +1341,9 @@ fn send(job: Job) -> bool {
                 match job {
                     Job::Entry { dir, pending, pending_count, disk_index, name, blob, replace } => {
                         if write(&dir, &name, &blob, replace)
-                            && let Some(index) = disk_index.get()
                             && let Some(key) = hex16(&name)
                         {
-                            index.write().unwrap_or_else(|e| e.into_inner()).insert(key);
+                            disk_index.insert_if_active(key);
                         }
                         forget(&pending, &pending_count, &name, &blob);
                     }

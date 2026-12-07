@@ -790,3 +790,50 @@ fn verified_disk_read_self_heals_missing_disk_index_entry() {
     assert!(store.on_disk(PSO));
     assert!(store.on_disk_bytes(&pso_key));
 }
+
+#[test]
+fn release_disk_index_frees_index_and_falls_back_to_metadata() {
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    assert!(write(store.entries.as_deref().unwrap(), PSO, BLOB_A, false));
+
+    store.prime_disk_index();
+    let pso_key = hex16(PSO).unwrap();
+    assert!(store.disk_index.is_active());
+    assert!(store.on_disk(PSO));
+    assert!(store.on_disk_bytes(&pso_key));
+
+    // Releasing drops the HashSet completely; subsequent lookups fall back to
+    // filesystem metadata and still observe files accurately.
+    store.release_disk_index();
+    assert!(!store.disk_index.is_active());
+    assert!(store.disk_index.entries.read().unwrap().is_none());
+    assert!(store.on_disk(PSO));
+    assert!(store.on_disk_bytes(&pso_key));
+
+    // Removing the file on disk is observed immediately via the metadata fallback.
+    fs::remove_file(entry(&store)).unwrap();
+    assert!(!store.on_disk(PSO));
+    assert!(!store.on_disk_bytes(&pso_key));
+}
+
+#[test]
+fn with_compile_gate_bypass_and_predicate_honor_bypass_now_and_urgent_flag() {
+    static URGENT: AtomicU8 = AtomicU8::new(0);
+    assert!(!compile_gate_bypassed());
+
+    // `bypass_now = true` bypasses immediately without needing the urgent flag.
+    with_compile_gate_bypass(true, None, 1, || {
+        assert!(compile_gate_bypassed());
+    });
+    assert!(!compile_gate_bypassed(), "bypass_now must be restored on scope exit");
+
+    // `bypass_now = false` with an urgent flag transitions dynamically when raised.
+    URGENT.store(0, Ordering::SeqCst);
+    with_compile_gate_bypass(false, Some(&URGENT), 2, || {
+        assert!(!compile_gate_bypassed());
+        URGENT.store(2, Ordering::SeqCst);
+        assert!(compile_gate_bypassed());
+    });
+    assert!(!compile_gate_bypassed(), "urgent_flag must be restored on scope exit");
+}
