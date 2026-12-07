@@ -1027,10 +1027,12 @@ impl Reads<'_> {
 /// (a persistent table's is the state's, [`State::persistent`]).
 /// Keeps a small 4-way history of recent layouts at this slot so alternating
 /// between 2–4 transient layouts preserves `from_before` carry hits.
+/// `used`: skip untouched slots at a list's end ([`SlotTable::release`]).
 #[derive(Default)]
 struct SlotTable {
     table: u64,
     described: Described,
+    used: bool,
     built: Box<Built>,
     /// Pointer-swapped with `built` (8 B swap instead of moving `Built`).
     #[allow(clippy::vec_box)]
@@ -1071,14 +1073,19 @@ impl Built {
 }
 
 impl SlotTable {
+    /// Its list emptied ([`Built::reuse`]); nothing to do where it was not
+    /// used since it was last emptied.
     fn release(&mut self) {
-        self.built.reuse();
-        self.history.iter_mut().for_each(|h| h.reuse());
+        if std::mem::take(&mut self.used) {
+            self.built.reuse();
+            self.history.iter_mut().for_each(|h| h.reuse());
+        }
     }
 
     fn forget(&mut self) {
         self.table = 0;
         self.described = Described::None;
+        self.used = true;
         self.release();
         self.built.layout = 0;
         for h in &mut self.history {
@@ -1088,6 +1095,7 @@ impl SlotTable {
     }
 
     fn select_layout(&mut self, layout: u64) {
+        self.used = true;
         if self.built.layout == layout {
             self.built.prior = self.built.made;
             self.built.made = false;
@@ -2620,6 +2628,7 @@ impl State {
             slots.resize_with(s + 1, SlotTable::default);
         }
         let at = &mut slots[s];
+        at.used = true;
         if let Some(layout) = noted {
             at.select_layout(layout);
             (at.table, at.described) = (handle, Described::Transient(layout));
@@ -5374,13 +5383,14 @@ impl State {
             // The entries named by their bytes' place that the stage reads
             // and whose word its program takes as a slot alone
             // (`slot_views`): each with the class the layout names it as.
-            let viewed: Vec<(u32, ResourceType)> = if built.bytes.is_empty()
-                || (!table_plan.every_slot && table_plan.slot_bits.is_empty())
-            {
+            // (None where the program takes no entry so, with no look at
+            // each: most stages.)
+            let takes_slots = table_plan.every_slot || table_plan.slot_bits.iter().any(|&w| w != 0);
+            let bytes: &[TableSlot] = if takes_slots { &built.bytes } else { &[] };
+            let viewed: Vec<(u32, ResourceType)> = if bytes.is_empty() {
                 Vec::new()
             } else {
-                built
-                    .bytes
+                bytes
                     .iter()
                     .filter(|&&k| {
                         let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
@@ -5923,7 +5933,11 @@ impl State {
     /// persistent table's), made empty where there is none yet.
     fn built_mut(&mut self, compute: bool, at: At) -> &mut Box<Built> {
         match at {
-            At::Slot(slot) => &mut self.table_slots[usize::from(compute)][usize::from(slot)].built,
+            At::Slot(slot) => {
+                let at = &mut self.table_slots[usize::from(compute)][usize::from(slot)];
+                at.used = true;
+                &mut at.built
+            }
             At::Persistent(i) => {
                 let pool = &mut self.built_pool;
                 self.persistent.entry(i).or_insert_with(|| pool.pop().unwrap_or_default())
@@ -6135,7 +6149,8 @@ impl State {
                             }
                         }
                     }
-                    let texture = crate::descriptor::host::is_texture_view(taken.view());
+                    let texture = taken.is_texture();
+                    debug_assert_eq!(texture, crate::descriptor::host::is_texture_view(taken.view()));
                     // (A view whose making noted something is made
                     // readable at every use: the note is counted so.)
                     if !n.is_some_and(|n| self.seen.ready(list, n, kind, texture).is_some())
@@ -8061,5 +8076,29 @@ mod hud_scissors_reuse_tests {
         map_hud_scissors_into(&mut output, &[], viewport);
         assert!(output.is_empty());
         assert_eq!(output.capacity(), capacity);
+    }
+}
+
+#[cfg(test)]
+mod slot_table_tests {
+    use super::SlotTable;
+
+    /// The empty at a list's end leaves a slot not set or built since the
+    /// last one, and empties one that was.
+    #[test]
+    fn an_empty_skips_a_slot_not_used_since_the_last() {
+        let mut s = SlotTable { used: true, ..Default::default() };
+        s.built.made = true;
+        s.built.words.push(3);
+        s.reuse();
+        assert!(!s.built.made && s.built.words.is_empty());
+        // Untouched since: left as the empty left it.
+        s.built.words.push(7);
+        s.reuse();
+        assert_eq!(s.built.words, [7], "an unused slot's list is not touched");
+        // Used again: emptied at the next.
+        s.used = true;
+        s.reuse();
+        assert!(s.built.words.is_empty());
     }
 }
