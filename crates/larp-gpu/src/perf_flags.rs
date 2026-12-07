@@ -67,9 +67,49 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
     )
 }
 
+/// Opt-in (`LARP_DEFER_RECORD`): the title's commands go through a queue on
+/// their list (`crate::list::with_state`) before they reach the host list.
+/// `1`/`on`: the queue runs at once, on the title's thread; `lazy`: it runs
+/// only when something reads the host list (a barrier, a copy, the close),
+/// still on the title's thread.
+fn defer_mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = defer_mode_of(std::env::var("LARP_DEFER_RECORD").ok().as_deref());
+        tracing::info!(mode, "perf: title commands through a queue on their list (LARP_DEFER_RECORD; 1 at once, 2 lazy, 3 workers)");
+        mode
+    })
+}
+
+/// `LARP_DEFER_RECORD`'s value as a mode: 0 off (unset or anything else),
+/// 1 at once, 2 lazy, 3 workers; trimmed and case-blind like the other flags.
+fn defer_mode_of(value: Option<&str>) -> u8 {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on") => 1,
+        Some("2" | "lazy") => 2,
+        Some("3" | "worker") => 3,
+        _ => 0,
+    }
+}
+
+pub(crate) fn defer_record() -> bool {
+    defer_mode() != 0
+}
+
+pub(crate) fn defer_lazy() -> bool {
+    defer_mode() == 2
+}
+
+/// `worker`: the queues run on workers of their own (`crate::list`); the
+/// title waits only where it reads a list (a barrier, a copy, the
+/// submission).
+pub(crate) fn defer_worker() -> bool {
+    defer_mode() == 3
+}
+
 #[cfg(test)]
 mod tests {
-    use super::flag_on;
+    use super::{defer_mode_of, flag_on};
     use std::ffi::OsStr;
 
     #[test]
@@ -87,6 +127,26 @@ mod tests {
                 !flag_on(Some(OsStr::new(v))),
                 "{v:?} should turn the flag off"
             );
+        }
+    }
+
+    #[test]
+    fn defer_record_modes_and_off_by_default() {
+        for (v, mode) in [
+            (None, 0),
+            (Some(""), 0),
+            (Some("0"), 0),
+            (Some("off"), 0),
+            (Some("yes"), 0),
+            (Some("1"), 1),
+            (Some("on"), 1),
+            (Some("2"), 2),
+            (Some(" Lazy "), 2),
+            (Some("3"), 3),
+            (Some("WORKER
+"), 3),
+        ] {
+            assert_eq!(defer_mode_of(v), mode, "{v:?}");
         }
     }
 }

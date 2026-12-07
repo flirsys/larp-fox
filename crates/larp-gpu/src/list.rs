@@ -115,6 +115,15 @@ struct List {
     /// [`allocate_upload`], kept until the list is reset; the host list the
     /// calls record into (decision 0007), and the draw state the title set.
     uploads: std::sync::Mutex<Vec<Vec<u8>>>,
+    /// Commands recorded and not yet run on the host list ([`with_state`],
+    /// `LARP_DEFER_RECORD`), in order.
+    queued: Queue<Op>,
+    /// Title objects the queued commands name, a reference each, kept until
+    /// the list is reset or freed ([`Kept`]).
+    kept: Kept,
+    /// A worker is asked to run the queue (`LARP_DEFER_RECORD=worker`),
+    /// holding a reference to the list until it has.
+    scheduled: std::sync::atomic::AtomicBool,
     host: Option<crate::host::HostList>,
     state: std::sync::Mutex<crate::draw::State>,
     /// The parts of the recording before `host`, in order, each closed: the
@@ -166,10 +175,353 @@ struct Part {
 const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 
+/// A command of the title's for its host list, run later in order
+/// ([`with_state`]).
+type Op = Box<dyn FnOnce(&crate::host::HostList, &mut crate::draw::State) + Send>;
+
+/// A value of the title's that a queued command carries as it is, unread
+/// until the command runs: an object handle of the layer's own (a pipeline,
+/// a heap), whose lifetime the command's run answers for.
+pub(crate) struct Carried<T>(pub(crate) T);
+// SAFETY: handles of the layer's objects, used under the list's order.
+unsafe impl<T> Send for Carried<T> {}
+impl<T> Carried<T> {
+    pub(crate) fn take(self) -> T {
+        self.0
+    }
+}
+
 /// Runs `f` with the host list and draw state of a title list, if there
-/// is a host GPU.
-pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
-    let Some(list) = host_list(this) else { return };
+/// is a host GPU. With `LARP_DEFER_RECORD` the command is queued on the
+/// list and the queue run ([`drain`]); `f` owns all it reads of the
+/// title's call.
+pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State) + Send + 'static) {
+    if !crate::perf_flags::defer_record() {
+        return with_state_now(this, f);
+    }
+    if host_list_raw(this).is_none() {
+        return;
+    }
+    // SAFETY: the title passes one of our lists.
+    let queued = unsafe { &(*this.cast::<List>()).queued };
+    let len = queued.push(Box::new(f));
+    if crate::perf_flags::defer_worker() {
+        workers::schedule(this);
+        // Backpressure: a title thread that records faster than the workers
+        // run its list stops and runs the queue itself (counted by this
+        // line in the "list queues" report), so a queue never holds more
+        // than `QUEUE_LIMIT` commands.
+        if len >= QUEUE_LIMIT {
+            drain(this);
+        }
+    } else if !crate::perf_flags::defer_lazy() || len >= QUEUE_LIMIT {
+        drain(this);
+    }
+}
+
+/// The most commands a list's queue holds before the recording thread runs
+/// it itself ([`with_state`]): about two heavy frames of one list.
+pub(crate) const QUEUE_LIMIT: usize = 16 * 1024;
+
+/// A list's queue of commands ([`with_state`]): pushed by the recording
+/// thread, taken whole by whoever runs it, under the list's state lock
+/// ([`Queue::run`]) so batches run in the order they were queued.
+pub(crate) struct Queue<T> {
+    items: std::sync::Mutex<Vec<T>>,
+}
+
+impl<T> Default for Queue<T> {
+    fn default() -> Self {
+        Queue { items: std::sync::Mutex::new(Vec::new()) }
+    }
+}
+
+impl<T> Queue<T> {
+    /// Queues `item`; the queue's length after it.
+    pub(crate) fn push(&self, item: T) -> usize {
+        let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
+        items.push(item);
+        let len = items.len();
+        drop(items);
+        stats::queued(len);
+        len
+    }
+
+    /// Runs what is queued, batch by batch, holding `state` throughout: a
+    /// batch taken by one runner never passes another's. `run` gets each
+    /// batch and says whether to go on (a batch it refuses is dropped).
+    /// Whether `state` was held by another runner when asked, and how many
+    /// items this call ran.
+    pub(crate) fn run<S>(&self, state: &std::sync::Mutex<S>, mut run: impl FnMut(&mut S, Vec<T>) -> bool) -> (bool, usize) {
+        let (mut state, blocked) = match state.try_lock() {
+            Ok(s) => (s, false),
+            Err(std::sync::TryLockError::Poisoned(e)) => (e.into_inner(), false),
+            Err(std::sync::TryLockError::WouldBlock) => (state.lock().unwrap_or_else(|e| e.into_inner()), true),
+        };
+        let mut ran = 0;
+        loop {
+            let items = std::mem::take(&mut *self.items.lock().unwrap_or_else(|e| e.into_inner()));
+            if items.is_empty() {
+                break;
+            }
+            ran += items.len();
+            if !run(&mut state, items) {
+                break;
+            }
+        }
+        (blocked, ran)
+    }
+}
+
+/// Title objects that queued commands name (pipelines, heaps, command
+/// signatures, the resources of copies and clears), a reference each taken
+/// as the title records: a command run later by a worker never names an
+/// object the title has released meanwhile. Released when the list is
+/// reset (after its queue has run) or freed.
+#[derive(Default)]
+pub(crate) struct Kept(std::sync::Mutex<Vec<usize>>);
+
+impl Kept {
+    /// Takes a reference to each object of `objects` (null ones skipped).
+    pub(crate) fn keep(&self, objects: &[This]) {
+        let mut kept = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        for &o in objects.iter().filter(|o| !o.is_null()) {
+            // The same object again (a pipeline set draw after draw): one
+            // reference answers for both.
+            if kept.last() == Some(&(o as usize)) {
+                continue;
+            }
+            object::add_ref(o);
+            kept.push(o as usize);
+        }
+    }
+
+    /// Releases every reference taken, through each object's own release
+    /// (the last one frees it).
+    pub(crate) fn release_all(&self) {
+        let kept = std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()));
+        for o in kept {
+            let o = o as This;
+            // SAFETY: one of our objects, alive by the reference taken in
+            // `keep`; slot 2 of every object's table is its release.
+            let release: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(*(*o).table().add(2)) };
+            release(o);
+        }
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        self.release_all();
+    }
+}
+
+/// With `LARP_DEFER_RECORD`: a reference to each of `objects` for as long as
+/// the list's queued commands may name them ([`Kept`]).
+fn keep(this: This, objects: &[This]) {
+    if crate::perf_flags::defer_record() && !this.is_null() {
+        // SAFETY: the title passes one of our lists.
+        unsafe { &(*this.cast::<List>()).kept }.keep(objects);
+    }
+}
+
+/// How the queues ran (`LARP_DEFER_RECORD=worker`), for the "list queues"
+/// report: the longest queue seen and the workers' busy time.
+mod stats {
+    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    static LONGEST: AtomicU64 = AtomicU64::new(0);
+    static BUSY_US: AtomicU64 = AtomicU64::new(0);
+    static RUNS: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn queued(len: usize) {
+        LONGEST.fetch_max(len as u64, Relaxed);
+    }
+
+    pub(super) fn worker_ran(took: std::time::Duration) {
+        BUSY_US.fetch_add(took.as_micros() as u64, Relaxed);
+        RUNS.fetch_add(1, Relaxed);
+    }
+
+    /// Longest queue, worker busy microseconds and worker runs since the
+    /// last call.
+    pub(super) fn take() -> (u64, u64, u64) {
+        (LONGEST.swap(0, Relaxed), BUSY_US.swap(0, Relaxed), RUNS.swap(0, Relaxed))
+    }
+}
+
+/// The threads that run the title lists' queues (`LARP_DEFER_RECORD=worker`)
+/// while the title records on.
+mod workers {
+    use super::{List, This};
+    use std::collections::VecDeque;
+    use std::sync::atomic::Ordering::{AcqRel, Release};
+    use std::sync::{Condvar, Mutex, OnceLock};
+
+    struct Pool {
+        lists: Mutex<VecDeque<usize>>,
+        wake: Condvar,
+    }
+
+    fn pool() -> &'static Pool {
+        static POOL: OnceLock<Pool> = OnceLock::new();
+        POOL.get_or_init(|| {
+            let count = std::env::var("LARP_DEFER_WORKERS")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|&n| (1..=16).contains(&n))
+                .unwrap_or(4);
+            tracing::info!(count, "perf: workers running the title lists' queues (LARP_DEFER_WORKERS)");
+            for i in 0..count {
+                let _ = std::thread::Builder::new()
+                    .name(format!("larp: list worker {i}"))
+                    .spawn(run);
+            }
+            Pool { lists: Mutex::new(VecDeque::new()), wake: Condvar::new() }
+        })
+    }
+
+    /// `this` has commands queued: a worker runs them, unless one is asked
+    /// to already (it runs all queued by the time it takes the list).
+    pub(super) fn schedule(this: This) {
+        // SAFETY: the title passes one of our lists.
+        let list = unsafe { &*this.cast::<List>() };
+        if list.scheduled.swap(true, AcqRel) {
+            return;
+        }
+        // The worker's reference: the list lives until its queue has run.
+        crate::object::add_ref(this);
+        let pool = pool();
+        pool.lists.lock().unwrap_or_else(|e| e.into_inner()).push_back(this as usize);
+        pool.wake.notify_one();
+    }
+
+    fn run() {
+        larp_tracy::title_thread_name("larp: list worker");
+        let pool = pool();
+        loop {
+            let this = {
+                let mut lists = pool.lists.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if let Some(l) = lists.pop_front() {
+                        break l;
+                    }
+                    lists = pool.wake.wait(lists).unwrap_or_else(|e| e.into_inner());
+                }
+            } as This;
+            // SAFETY: the reference taken at `schedule` keeps it.
+            let list = unsafe { &*this.cast::<List>() };
+            // Cleared first: a command queued from here on asks again.
+            list.scheduled.store(false, Release);
+            let started = std::time::Instant::now();
+            super::run_queue(this, false);
+            super::stats::worker_ran(started.elapsed());
+            crate::object::release_boxed::<List>(this);
+        }
+    }
+}
+
+/// Runs the commands queued on a title list ([`with_state`]), in order:
+/// before anything reads or records its host list but through the queue.
+/// With workers, waits for one running the list's queue.
+#[track_caller]
+pub(crate) fn drain(this: This) {
+    if this.is_null() || !crate::perf_flags::defer_record() {
+        return;
+    }
+    if crate::perf_flags::defer_worker() {
+        let started = std::time::Instant::now();
+        if let Some((blocked, ran)) = run_queue(this, true) {
+            syncs::note(std::panic::Location::caller(), blocked, ran, started.elapsed());
+        }
+    } else {
+        run_queue(this, false);
+    }
+}
+
+/// Runs what is queued on `this`, taking the queue under the state's lock
+/// (so a worker's batch and a caller's never pass each other). With
+/// `timed`: whether the lock was held by another (a worker) and how many
+/// commands this caller ran, if either.
+fn run_queue(this: This, timed: bool) -> Option<(bool, usize)> {
+    // SAFETY: the title passes one of our lists.
+    let title = unsafe { &*this.cast::<List>() };
+    let (blocked, ran) = title.queued.run(&title.state, |state, ops| {
+        let Some(list) = host_list_raw(this) else { return false };
+        for op in ops {
+            op(list, state);
+        }
+        true
+    });
+    (timed && (blocked || ran != 0)).then_some((blocked, ran))
+}
+
+/// Where the title's threads wait for the queue of a list (workers on):
+/// by the call that needed it.
+mod syncs {
+    use std::collections::HashMap;
+    use std::panic::Location;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    /// By caller: calls, those that waited on a worker, commands run by the
+    /// caller, microseconds.
+    static SEEN: Mutex<Option<HashMap<(&'static str, u32), [u64; 4]>>> = Mutex::new(None);
+
+    pub(super) fn note(at: &'static Location<'static>, blocked: bool, ran: usize, took: Duration) {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let e = seen.get_or_insert_with(HashMap::new).entry((at.file(), at.line())).or_default();
+        e[0] += 1;
+        e[1] += u64::from(blocked);
+        e[2] += ran as u64;
+        e[3] += took.as_micros() as u64;
+    }
+
+    pub(crate) fn report(frames: f64) {
+        let Some(seen) = SEEN.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        let mut v: Vec<_> = seen.into_iter().collect();
+        v.sort_by_key(|(_, e)| std::cmp::Reverse(e[3]));
+        let f = frames.max(1.0);
+        let total: u64 = v.iter().map(|(_, e)| e[3]).sum();
+        let lines: Vec<String> = v
+            .iter()
+            .take(12)
+            .map(|((file, line), e)| {
+                let file = file.rsplit(['/', '\\']).next().unwrap_or(file);
+                format!(
+                    "{file}:{line} {:.3} ms ({:.1} calls, {:.1} waited, {:.1} commands run)",
+                    e[3] as f64 / 1000.0 / f,
+                    e[0] as f64 / f,
+                    e[1] as f64 / f,
+                    e[2] as f64 / f
+                )
+            })
+            .collect();
+        let (longest, busy, runs) = super::stats::take();
+        tracing::info!(
+            "list queues (LARP_DEFER_RECORD=worker), per frame: workers busy {:.3} ms in all over {:.1} runs, longest queue {longest} commands (limit {}); title threads waited {:.3} ms in all; {}",
+            busy as f64 / 1000.0 / f,
+            runs as f64 / f,
+            super::QUEUE_LIMIT,
+            total as f64 / 1000.0 / f,
+            lines.join("; ")
+        );
+    }
+}
+
+pub(crate) fn sync_report(frames: f64) {
+    if crate::perf_flags::defer_worker() {
+        syncs::report(frames);
+    }
+}
+
+/// [`with_state`] at once, after what is queued: for a call whose answer
+/// the title waits for, or that reads the title's memory as it runs.
+#[track_caller]
+pub(crate) fn with_state_now(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+    drain(this);
+    let Some(list) = host_list_raw(this) else { return };
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
@@ -184,6 +536,7 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
 /// keeps them: its state goes with its last part.
 pub(crate) fn tables_done(lists: &[This]) {
     for &this in lists {
+        drain(this);
         if this.is_null() {
             continue;
         }
@@ -211,8 +564,16 @@ pub(crate) fn host_parts(this: This) -> Vec<usize> {
         .collect()
 }
 
-/// The host list behind a title list, if there is a host GPU.
+/// The host list behind a title list, if there is a host GPU: what is
+/// queued on it run first ([`drain`]).
+#[track_caller]
 pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
+    drain(this);
+    host_list_raw(this)
+}
+
+/// [`host_list`] without running the queue.
+fn host_list_raw<'a>(this: This) -> Option<&'a crate::host::HostList> {
     if this.is_null() {
         return None;
     }
@@ -228,6 +589,7 @@ pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
     if this.is_null() {
         return Vec::new();
     }
+    drain(this);
     // SAFETY: the title passes one of our lists, closed: nothing records
     // into it.
     let list = unsafe { &*this.cast::<List>() };
@@ -250,6 +612,7 @@ pub(crate) fn with_recording<R>(
     if table != LIST_FUNCTIONS.0.as_ptr().cast() && table != NEWER_LIST_FUNCTIONS.0.as_ptr().cast() {
         return None;
     }
+    drain(this);
     // SAFETY: one of our lists, by its table.
     let list = unsafe { &*this.cast::<List>() };
     let host = list.host.as_ref()?;
@@ -469,6 +832,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
 /// list too ([`end_at_write`]), so that a waiter goes behind what was
 /// recorded before the write and nothing after it.
 fn cut(this: This, wait: ValueWait) {
+    drain(this);
     cut_with(this, wait, crate::pix::forward_enabled(), fresh_list);
 }
 
@@ -571,6 +935,7 @@ fn waited(address: u64, bytes: usize) -> bool {
 /// places. Without a new host list the write stays in the host list it was
 /// recorded in and counts when that one has run (said once, counted).
 fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
+    drain(this);
     end_at_write_with(
         this,
         address,
@@ -654,6 +1019,7 @@ fn waits_in(list: &List) -> bool {
 /// Whether list `this` recorded a wait for a memory value (with waits cut
 /// into lists).
 pub(crate) fn cut_list(this: This) -> bool {
+    drain(this);
     if this.is_null() {
         return false;
     }
@@ -683,6 +1049,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
     // for a list with a wait.
     let mut seen: Vec<(This, Option<(usize, Vec<usize>)>)> = Vec::new();
     for &this in lists {
+        drain(this);
         if this.is_null() {
             continue;
         }
@@ -789,6 +1156,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
     let mut seen: Vec<(This, Vec<usize>)> = Vec::new();
     let mut order = Vec::new();
     for &this in lists {
+        drain(this);
         if this.is_null() {
             continue;
         }
@@ -911,6 +1279,9 @@ fn new_list(
         pipeline_shadow: [0; 8],
         newer: [0; 256],
         uploads: Default::default(),
+        queued: Default::default(),
+        kept: Default::default(),
+        scheduled: Default::default(),
         host: crate::host::host().and_then(|h| match h.new_list() {
             Ok(mut list) => {
                 list.mark_title();
@@ -960,7 +1331,13 @@ extern "system" fn list_type(this: This) -> u32 {
 }
 extern "system" fn close(this: This) -> HRESULT {
     let _zone = larp_tracy::zone!("list: close");
-    if let Some(host) = host_list(this) {
+    if crate::perf_flags::defer_worker() {
+        // Queued: the submission runs what is left ([`detach`]).
+        with_state(this, |host, _| {
+            crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
+            host.close();
+        });
+    } else if let Some(host) = host_list(this) {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.close();
     }
@@ -970,6 +1347,11 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     if allocator.is_null() {
         return E_INVALIDARG;
     }
+    // What the last recording queued, run before the list is cleared; then
+    // the objects its commands named are let go.
+    drain(this);
+    // SAFETY: the title passes one of our lists.
+    unsafe { &(*this.cast::<List>()).kept }.release_all();
     larp_tracy::title_thread_name("title: records lists");
     let _zone = larp_tracy::zone!("list: reset");
     crate::dlssfg::discard_recording(this);
@@ -993,7 +1375,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
             .unwrap_or_else(|e| e.into_inner())
             .clear();
     }
-    with_state(this, |host, state| {
+    with_state_now(this, move |host, state| {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.reset();
         crate::cardzones::own(host, crate::cardzones::START);
@@ -1255,8 +1637,18 @@ extern "system" fn copy_buffer_region(
     len: u64,
 ) {
     let _zone = larp_tracy::zone_fine!("list: copy buffer region");
-    if let Some(list) = host_list(this)
-        && let Some(to) = buffer_range(dst, dst_offset, len)
+    if crate::perf_flags::defer_record() {
+        // Handles and numbers only: through the queue.
+        keep(this, &[dst, src]);
+        let (dst, src) = (dst as usize, src as usize);
+        with_state(this, move |list, _| copy_buffer_region_on(list, dst as This, dst_offset, src as This, src_offset, len));
+    } else if let Some(list) = host_list(this) {
+        copy_buffer_region_on(list, dst, dst_offset, src, src_offset, len);
+    }
+}
+
+fn copy_buffer_region_on(list: &crate::host::HostList, dst: This, dst_offset: u64, src: This, src_offset: u64, len: u64) {
+    if let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
         && !crate::rt::size_copied(list, to as usize, from as usize, len)
         && !copy_owned(list, to as u64, from as u64, len)
@@ -1281,9 +1673,16 @@ fn unlike(dst: This, src: This) -> bool {
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     let _zone = larp_tracy::zone_fine!("list: copy resource");
-    let Some(list) = host_list(this) else {
-        return;
-    };
+    if crate::perf_flags::defer_record() {
+        keep(this, &[dst, src]);
+        let (dst, src) = (dst as usize, src as usize);
+        with_state(this, move |list, _| copy_resource_on(list, dst as This, src as This));
+    } else if let Some(list) = host_list(this) {
+        copy_resource_on(list, dst, src);
+    }
+}
+
+fn copy_resource_on(list: &crate::host::HostList, dst: This, src: This) {
     if let (Some(to), Some(from)) = (
         crate::resource::host_resource(dst),
         crate::resource::host_resource(src),
@@ -1340,13 +1739,42 @@ extern "system" fn copy_texture_region(
     source_box: *const [u32; 6],
 ) {
     let _zone = larp_tracy::zone_fine!("list: copy texture region");
+    if !crate::perf_flags::defer_record() {
+        if let Some(list) = host_list(this) {
+            copy_texture_region_on(list, dst, x, y, z, src, source_box);
+        }
+        return;
+    }
+    // The locations and the box are the title's memory for the call only:
+    // copied, and the copy recorded through the queue.
+    // SAFETY: the title passes both locations and the box (null is tolerated).
+    let (Some(&dst), Some(&src)) = (unsafe { dst.as_ref() }, unsafe { src.as_ref() }) else {
+        return;
+    };
+    let source_box = unsafe { source_box.as_ref() }.copied();
+    keep(this, &[dst.resource, src.resource]);
+    let args = Carried((dst, src, source_box));
+    with_state(this, move |list, _| {
+        let (dst, src, source_box) = args.take();
+        let b = source_box.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
+        copy_texture_region_on(list, &dst, x, y, z, &src, b);
+    });
+}
+
+fn copy_texture_region_on(
+    list: &crate::host::HostList,
+    dst: *const CopyLocation,
+    x: u32,
+    y: u32,
+    z: u32,
+    src: *const CopyLocation,
+    source_box: *const [u32; 6],
+) {
     use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
     use windows::core::Interface;
     const FOOTPRINT: u32 = 1;
     // SAFETY: the title passes both locations (null is tolerated).
-    let (Some(list), Some(&dst), Some(&src)) = (host_list(this), unsafe { dst.as_ref() }, unsafe {
-        src.as_ref()
-    }) else {
+    let (Some(&dst), Some(&src)) = (unsafe { dst.as_ref() }, unsafe { src.as_ref() }) else {
         return;
     };
     let Some(to) = crate::resource::host_resource(dst.resource) else {
@@ -1743,6 +2171,7 @@ extern "system" fn resolve(
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub(crate) struct Rect {
     left: i32,
     top: i32,
@@ -1758,24 +2187,41 @@ extern "system" fn clear_rtv(
     rects: *const Rect,
 ) {
     let _zone = larp_tracy::zone_fine!("list: clear");
-    let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
-    else {
+    // The view's record and the call's values are taken now (the title may
+    // write the view again once the call returns); the clear is queued.
+    let Some(record) = crate::descriptor::rtv_record(handle) else {
         return;
     };
+    // SAFETY: the title passes four floats (null is tolerated).
+    let Some(&color) = (unsafe { color.as_ref() }) else {
+        return;
+    };
+    let rects: Option<Vec<Rect>> = (count > 0 && !rects.is_null()).then(|| {
+        // SAFETY: the title passes `count` rectangles.
+        unsafe { std::slice::from_raw_parts(rects, count as usize) }.to_vec()
+    });
+    keep(this, &[record.resource]);
+    let record = Carried(record);
+    with_state(this, move |list, _| clear_rtv_on(list, record.take(), &color, count, rects.as_deref()));
+}
+
+fn clear_rtv_on(
+    list: &crate::host::HostList,
+    record: crate::descriptor::RtvRecord,
+    color: &[f32; 4],
+    count: u32,
+    rects: Option<&[Rect]>,
+) {
+    let _ = count;
     let (Some(texture), Some(host)) = (
         crate::resource::host_resource(record.resource),
         crate::host::host(),
     ) else {
         return;
     };
-    // SAFETY: the title passes four floats (null is tolerated).
-    let Some(color) = (unsafe { color.as_ref() }) else {
-        return;
-    };
-    let rects = (count > 0 && !rects.is_null()).then(|| {
-        // SAFETY: the title passes `count` rectangles, laid out as the host's.
-        unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
-    });
+    // (Laid out as the host's.)
+    // SAFETY: the same four i32 fields, repr(C).
+    let rects = rects.map(|r| unsafe { std::slice::from_raw_parts(r.as_ptr().cast(), r.len()) });
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
         // SAFETY: a live resource.
@@ -1808,21 +2254,38 @@ extern "system" fn clear_dsv(
     rects: *const Rect,
 ) {
     let _zone = larp_tracy::zone_fine!("list: clear");
-    use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
-    let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
-    else {
+    // As [`clear_rtv`]: taken now, cleared through the queue.
+    let Some(record) = crate::descriptor::dsv_record(handle) else {
         return;
     };
+    let rects: Option<Vec<Rect>> = (count > 0 && !rects.is_null()).then(|| {
+        // SAFETY: the title passes `count` rectangles.
+        unsafe { std::slice::from_raw_parts(rects, count as usize) }.to_vec()
+    });
+    keep(this, &[record.resource]);
+    let record = Carried(record);
+    with_state(this, move |list, _| clear_dsv_on(list, record.take(), flags, depth, stencil, count, rects.as_deref()));
+}
+
+fn clear_dsv_on(
+    list: &crate::host::HostList,
+    record: crate::descriptor::RtvRecord,
+    flags: u32,
+    depth: f32,
+    stencil: u8,
+    count: u32,
+    rects: Option<&[Rect]>,
+) {
+    let _ = count;
+    use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
     let (Some(texture), Some(host)) = (
         crate::resource::host_resource(record.resource),
         crate::host::host(),
     ) else {
         return;
     };
-    let rects = (count > 0 && !rects.is_null()).then(|| {
-        // SAFETY: the title passes `count` rectangles, laid out as the host's.
-        unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
-    });
+    // SAFETY: the same four i32 fields, repr(C), laid out as the host's.
+    let rects = rects.map(|r| unsafe { std::slice::from_raw_parts(r.as_ptr().cast(), r.len()) });
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
         // SAFETY: a live resource.
@@ -2018,7 +2481,9 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     let _zone = larp_tracy::zone_fine!("list: set pipeline");
     crate::pipeline::bound(pipeline);
-    with_state(this, |_, state| state.set_pipeline(pipeline));
+    keep(this, &[pipeline]);
+    let pipeline = Carried(pipeline);
+    with_state(this, move |_, state| state.set_pipeline(pipeline.take()));
 }
 
 /// Pipeline syncs `(flags, control, address, size)`: the cache
@@ -2085,7 +2550,8 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
     // Moving the vector keeps its heap block where it is.
     uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
-    with_state(this, |_, s| s.upload_block(at as u64, size));
+    let address = at as u64;
+    with_state(this, move |_, s| s.upload_block(address, size));
     at
 }
 
@@ -2112,7 +2578,7 @@ mod state {
     }
 
     pub(super) extern "system" fn topology(this: This, topology: u32) {
-        with_state(this, |list, s| s.set_topology(list, topology));
+        with_state(this, move |list, s| s.set_topology(list, topology));
     }
     pub(super) extern "system" fn viewports(
         this: This,
@@ -2121,39 +2587,49 @@ mod state {
     ) {
         // (Through the draw state, which keeps them for the host list
         // that continues this one after a cut: `State::replay`.)
-        with_state(this, |list, s| s.set_viewports(list, items(viewports, count)));
+        let viewports = items(viewports, count).to_vec();
+        with_state(this, move |list, s| s.set_viewports(list, &viewports));
     }
     pub(super) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
-        with_state(this, |list, s| s.set_scissors(list, items(rects, count)));
+        let rects = items(rects, count).to_vec();
+        with_state(this, move |list, s| s.set_scissors(list, &rects));
     }
     pub(super) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
-        with_state(this, |list, s| {
-            // SAFETY: the title passes four floats or null.
-            s.set_blend_factor(list, unsafe { factor.as_ref() })
-        });
+        // SAFETY: the title passes four floats or null.
+        let factor = unsafe { factor.as_ref() }.copied();
+        with_state(this, move |list, s| s.set_blend_factor(list, factor.as_ref()));
     }
     pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
-        with_state(this, |list, s| s.set_stencil_ref(list, reference));
+        with_state(this, move |list, s| s.set_stencil_ref(list, reference));
     }
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
-        with_state(this, |list, s| s.set_depth_bounds(list, min, max));
+        with_state(this, move |list, s| s.set_depth_bounds(list, min, max));
     }
     pub(super) extern "system" fn quad_mask(this: This, mask: u64) {
-        with_state(this, |_, s| s.set_quad_mask(mask));
+        with_state(this, move |_, s| s.set_quad_mask(mask));
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
-        with_state(this, |_, s| s.set_heaps(items(heaps, count)));
+        let heaps = items(heaps, count).to_vec();
+        super::keep(this, &heaps);
+        let heaps = super::Carried(heaps);
+        with_state(this, move |_, s| s.set_heaps(&heaps.take()));
     }
     pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
         let _zone = larp_tracy::zone_fine!("list: table");
-        with_state(this, |_, s| s.set_table(true, slot, handle));
+        // The thread's fill note, taken as the title binds (a queued
+        // command may run after the thread's next fill).
+        let noted = crate::tablefill::noted(handle);
+        with_state(this, move |_, s| s.set_table(true, slot, handle, noted));
     }
     pub(super) extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
         let _zone = larp_tracy::zone_fine!("list: table");
-        with_state(this, |_, s| s.set_table(false, slot, handle));
+        // The thread's fill note, taken as the title binds (a queued
+        // command may run after the thread's next fill).
+        let noted = crate::tablefill::noted(handle);
+        with_state(this, move |_, s| s.set_table(false, slot, handle, noted));
     }
     pub(super) extern "system" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
-        with_state(this, |_, s| s.set_constants(true, slot, &[value], offset));
+        with_state(this, move |_, s| s.set_constants(true, slot, &[value], offset));
     }
     pub(super) extern "system" fn graphics_constant(
         this: This,
@@ -2161,7 +2637,7 @@ mod state {
         value: u32,
         offset: u32,
     ) {
-        with_state(this, |_, s| s.set_constants(false, slot, &[value], offset));
+        with_state(this, move |_, s| s.set_constants(false, slot, &[value], offset));
     }
     pub(super) extern "system" fn compute_constants(
         this: This,
@@ -2171,9 +2647,8 @@ mod state {
         offset: u32,
     ) {
         let _zone = larp_tracy::zone_fine!("list: constants");
-        with_state(this, |_, s| {
-            s.set_constants(true, slot, items(values, count), offset)
-        });
+        let values = items(values, count).to_vec();
+        with_state(this, move |_, s| s.set_constants(true, slot, &values, offset));
     }
     pub(super) extern "system" fn graphics_constants(
         this: This,
@@ -2183,22 +2658,21 @@ mod state {
         offset: u32,
     ) {
         let _zone = larp_tracy::zone_fine!("list: constants");
-        with_state(this, |_, s| {
-            s.set_constants(false, slot, items(values, count), offset)
-        });
+        let values = items(values, count).to_vec();
+        with_state(this, move |_, s| s.set_constants(false, slot, &values, offset));
     }
     /// Root constant buffer, shader resource and unordered access views.
     pub(super) extern "system" fn compute_view(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         #[cfg(feature = "diagnostics")]
         crate::writers::view(true, slot, address, false);
-        with_state(this, |_, s| s.set_view(true, slot, address, 0));
+        with_state(this, move |_, s| s.set_view(true, slot, address, 0));
     }
     pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         #[cfg(feature = "diagnostics")]
         crate::writers::view(false, slot, address, false);
-        with_state(this, |_, s| s.set_view(false, slot, address, 0));
+        with_state(this, move |_, s| s.set_view(false, slot, address, 0));
     }
     /// The size the engine's setter stored for a root view bound now on
     /// this thread (`crate::rootsize::bound`; 0: none, and always 0 on a
@@ -2221,27 +2695,28 @@ mod state {
     pub(super) extern "system" fn compute_srv(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(true, false, slot, address);
-        with_state(this, |_, s| s.set_view(true, slot, address, size));
+        with_state(this, move |_, s| s.set_view(true, slot, address, size));
     }
     pub(super) extern "system" fn graphics_srv(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(false, false, slot, address);
-        with_state(this, |_, s| s.set_view(false, slot, address, size));
+        with_state(this, move |_, s| s.set_view(false, slot, address, size));
     }
     pub(super) extern "system" fn compute_uav(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(true, true, slot, address);
-        with_state(this, |_, s| s.set_view(true, slot, address, size));
+        with_state(this, move |_, s| s.set_view(true, slot, address, size));
     }
     pub(super) extern "system" fn graphics_uav(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(false, true, slot, address);
-        with_state(this, |_, s| s.set_view(false, slot, address, size));
+        with_state(this, move |_, s| s.set_view(false, slot, address, size));
     }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
         let _zone = larp_tracy::zone_fine!("list: index buffer");
         // SAFETY: the title passes a view or null.
-        with_state(this, |_, s| s.set_index_buffer(unsafe { view.as_ref() }));
+        let view = unsafe { view.as_ref() }.copied();
+        with_state(this, move |_, s| s.set_index_buffer(view.as_ref()));
     }
     pub(super) extern "system" fn vertex_buffers(
         this: This,
@@ -2250,12 +2725,10 @@ mod state {
         views: *const VertexView,
     ) {
         let _zone = larp_tracy::zone_fine!("list: vertex buffers");
-        with_state(this, |_, s| {
-            if views.is_null() {
-                s.clear_vertex_buffers(start, count);
-            } else {
-                s.set_vertex_buffers(start, items(views, count));
-            }
+        let views = (!views.is_null()).then(|| items(views, count).to_vec());
+        with_state(this, move |_, s| match &views {
+            None => s.clear_vertex_buffers(start, count),
+            Some(views) => s.set_vertex_buffers(start, views),
         });
     }
     /// `(count, handles, one range, depth)`: with one range, the handles
@@ -2302,7 +2775,8 @@ mod state {
         };
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
-        with_state(this, |list, s| s.set_targets(list, &handles, depth));
+        let handles = handles.to_vec();
+        with_state(this, move |list, s| s.set_targets(list, &handles, depth));
     }
     pub(super) extern "system" fn draw(
         this: This,
@@ -2313,19 +2787,19 @@ mod state {
     ) {
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
-        with_state(this, |list, s| {
+        with_state(this, move |list, s| {
             s.draw(list, vertices, instances, first, first_instance)
         });
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         let _zone = larp_tracy::zone_fine!("list: dispatch");
         super::count_dispatch();
-        with_state(this, |list, s| s.dispatch(list, x, y, z, false));
+        with_state(this, move |list, s| s.dispatch(list, x, y, z, false));
     }
     /// `DispatchX`; `threads`: x, y and z count threads.
     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
         super::count_dispatch();
-        with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
+        with_state(this, move |list, s| s.dispatch(list, x, y, z, threads));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
@@ -2336,7 +2810,7 @@ mod state {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        with_state(this, move |list, s| s.dispatch_mesh(list, x));
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
     /// shortcut: dispatches whose group count is in GPU memory (indirect)
@@ -2355,7 +2829,7 @@ mod state {
             ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
             return;
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        with_state(this, move |list, s| s.dispatch_mesh(list, x));
     }
     pub(super) extern "system" fn draw_indexed(
         this: This,
@@ -2367,7 +2841,7 @@ mod state {
     ) {
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
-        with_state(this, |list, s| {
+        with_state(this, move |list, s| {
             s.draw_indexed(list, indices, instances, first, base, first_instance)
         });
     }
@@ -2405,17 +2879,22 @@ extern "system" fn execute_indirect(
     };
     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
     let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
-    let mut ran = false;
+    let counted = !count.is_null();
+    keep(this, &[signature]);
+    let signature = signature as usize;
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
     {
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
-        with_state(this, |list, s| {
-            ran = s.execute_indirect(list, (kind, stride, max), address, counter);
+        with_state(this, move |list, s| {
+            let ran = s.execute_indirect(list, (kind, stride, max), address, counter);
             if kind != DISPATCH {
                 s.queried(list, ran);
+            }
+            if !ran {
+                indirect_dropped(signature, stride, max, Some(address), counted);
             }
         });
     } else {
@@ -2425,21 +2904,24 @@ extern "system" fn execute_indirect(
             address.is_some(),
             count.is_null() || counter.is_some()
         ));
+        indirect_dropped(signature, stride, max, address, counted);
     }
-    if ran {
-        return;
-    }
+}
+
+/// An indirect execution not run: counted, and said once per signature.
+fn indirect_dropped(signature: usize, stride: u32, max: u32, address: Option<u64>, counted: bool) {
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if !seen.contains(&(signature as usize)) {
-        seen.push(signature as usize);
+    if !seen.contains(&signature) {
+        seen.push(signature);
+        let args = crate::signature::layout(signature as This).map(|(_, args)| format!("{args:?}"));
         tracing::warn!(
             stride,
-            ?args,
+            args = args.as_deref().unwrap_or("?"),
             max,
             address = ?address.map(|a| format!("{a:#x}")),
-            counted = !count.is_null(),
+            counted,
             "indirect execution: dropped (said once per signature)"
         );
     }
@@ -2611,6 +3093,16 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     if count > 0 {
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
     }
+    // Read now (the groups are the title's memory for the call only), passed
+    // through the queue.
+    #[cfg(not(feature = "diagnostics"))]
+    if count > 0 && crate::perf_flags::defer_record() {
+        let read = Carried(crate::barriers::title_groups_read(count, groups));
+        with_state(this, move |list, _| {
+            crate::barriers::title_groups_record(list, read.take());
+        });
+        return;
+    }
     if count > 0
         && let Some(list) = host_list(this)
     {
@@ -2665,7 +3157,7 @@ extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, fl
 /// submissions are sent ahead (`crate::host::late`): a submission that
 /// runs at once has nothing in the air for a queue to wait behind.
 fn write_value(this: This, address: u64, what: Written, bytes: usize) {
-    if address != 0 && crate::host::late() && host_list(this).is_some() && waited(address, bytes) {
+    if address != 0 && crate::host::late() && host_list_raw(this).is_some() && waited(address, bytes) {
         crate::queues::write(crate::queues::WRITE_WAITED);
         end_at_write(this, address, what, bytes);
         return;
@@ -2692,6 +3184,10 @@ fn value_written(this: This, address: u64, value: u64) {
 
 fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
     if address == 0 {
+        return;
+    }
+    if crate::perf_flags::defer_record() && host_list_raw(this).is_some() {
+        with_state(this, move |list, _| defer_write_on(list, address, what, bytes));
         return;
     }
     if let Some(list) = host_list(this) {
@@ -2744,6 +3240,8 @@ fn apply_pix_marker_if(this: This, marker: crate::pix::DecodedMarker, forward: b
     if !forward || this.is_null() {
         return;
     }
+    // What is queued goes ahead of the marker.
+    drain(this);
     // SAFETY: `this` is non-null and points to one of our live `List`s.
     let list = unsafe { &*this.cast::<List>() };
     let Some(host) = list.host.as_ref() else {
@@ -2979,6 +3477,9 @@ mod pix_table_tests {
             pipeline_shadow: [0; 8],
             newer: [0; 256],
             uploads: Default::default(),
+            queued: Default::default(),
+            kept: Default::default(),
+            scheduled: Default::default(),
             host: Some(host),
             state: Default::default(),
             earlier: Vec::new(),
@@ -3219,5 +3720,112 @@ mod pix_table_tests {
             .count();
         assert_eq!(begins, MAX_LIST_EVENT_DEPTH + 1);
         assert_eq!(begins, ends);
+    }
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::{Kept, Queue};
+    use crate::object::{self, Object, Table, This};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    /// A producer that records faster than two runners take its queue, with
+    /// the producer running the queue itself at a limit (as `with_state`
+    /// does): every item runs once, in the order queued, and the queue never
+    /// grows past the limit.
+    #[test]
+    fn queue_keeps_order_and_stays_bounded_under_a_fast_producer() {
+        const ITEMS: u64 = 200_000;
+        const LIMIT: usize = 64;
+        let queue = Arc::new(Queue::<u64>::default());
+        let ran = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let done = Arc::new(AtomicBool::new(false));
+        let run = |queue: &Queue<u64>, ran: &Mutex<Vec<u64>>| {
+            queue.run(ran, |ran, items| {
+                ran.extend(items);
+                true
+            });
+        };
+        let runners: Vec<_> = (0..2)
+            .map(|_| {
+                let (queue, ran, done) = (queue.clone(), ran.clone(), done.clone());
+                std::thread::spawn(move || {
+                    while !done.load(Ordering::Acquire) {
+                        run(&queue, &ran);
+                        std::thread::yield_now();
+                    }
+                })
+            })
+            .collect();
+        let mut longest = 0;
+        for i in 0..ITEMS {
+            let len = queue.push(i);
+            longest = longest.max(len);
+            if len >= LIMIT {
+                run(&queue, &ran);
+            }
+        }
+        done.store(true, Ordering::Release);
+        for r in runners {
+            r.join().unwrap();
+        }
+        run(&queue, &ran);
+        assert!(longest <= LIMIT, "queue grew to {longest}");
+        let ran = ran.lock().unwrap();
+        assert_eq!(ran.len() as u64, ITEMS);
+        assert!(ran.iter().copied().eq(0..ITEMS), "items ran out of order");
+    }
+
+    /// A batch the runner refuses (no host list) is dropped, and what was
+    /// queued after it still runs on the next call.
+    #[test]
+    fn a_refused_batch_is_dropped_and_the_queue_goes_on() {
+        let queue = Queue::<u32>::default();
+        let state = Mutex::new(Vec::new());
+        queue.push(1);
+        queue.push(2);
+        assert_eq!(queue.run(&state, |_, _| false), (false, 2));
+        queue.push(3);
+        queue.run(&state, |s, items| {
+            s.extend(items);
+            true
+        });
+        assert_eq!(*state.lock().unwrap(), [3]);
+    }
+
+    static RELEASES: AtomicUsize = AtomicUsize::new(0);
+    static LEFT: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+    extern "system" fn counted_release(this: This) -> u32 {
+        RELEASES.fetch_add(1, Ordering::SeqCst);
+        let left = object::release(this);
+        LEFT.store(left as usize, Ordering::SeqCst);
+        left
+    }
+
+    static COUNTED: Table<3> = Table([std::ptr::null(), std::ptr::null(), counted_release as *const ()]);
+
+    /// An object a queued command names outlives the title's release of it
+    /// until the list lets it go: `Kept` holds one reference (however often
+    /// the object is named in a row) and gives it back through the object's
+    /// own release.
+    #[test]
+    fn kept_objects_outlive_the_title_release_until_let_go() {
+        let object = Box::new(Object::new(&COUNTED));
+        let o: This = &*object;
+        assert_eq!(object::add_ref(o), 1); // the title's reference
+        let kept = Kept::default();
+        kept.keep(&[o, o, std::ptr::null()]);
+        kept.keep(&[o]);
+        // The title releases its own: the list's reference keeps it.
+        assert_eq!(object::release(o), 1);
+        assert_eq!(RELEASES.load(Ordering::SeqCst), 0);
+        kept.release_all();
+        assert_eq!(RELEASES.load(Ordering::SeqCst), 1);
+        assert_eq!(LEFT.load(Ordering::SeqCst), 0);
+        // Nothing left to let go, also when the list is freed.
+        drop(kept);
+        assert_eq!(RELEASES.load(Ordering::SeqCst), 1);
     }
 }
