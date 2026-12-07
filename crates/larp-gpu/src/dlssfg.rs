@@ -1244,6 +1244,8 @@ struct Presenting {
     /// The title's last present, and the time between its presents.
     last: Option<Instant>,
     interval: Duration,
+    /// The title's last [`STEPS_KEPT`] frame steps (clamped), for [`paced_interval`].
+    steps: VecDeque<Duration>,
     /// The last frame's camera, if the frame before this one was generated to.
     earlier: Option<View>,
     /// The next evaluation starts anew: the frame before it was not given
@@ -1292,6 +1294,7 @@ impl Presenting {
             waiting: VecDeque::new(),
             last: None,
             interval: Duration::from_micros(33_333),
+            steps: VecDeque::new(),
             earlier: None,
             anew: true,
             step: Duration::from_micros(33_333),
@@ -1323,6 +1326,7 @@ impl Presenting {
         &mut self,
         host: &Host,
         name: &'static str,
+        reads_title: bool,
         record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded),
     ) -> bool {
         // SAFETY: our fence.
@@ -1371,7 +1375,7 @@ impl Presenting {
                 record(&own.list, &own.zones);
                 own.zones.close(host, &own.list);
                 own.list.Close()?;
-                host.run_own(&own.list, &self.fence, self.sent + 1)
+                host.run_own(&own.list, &self.fence, self.sent + 1, reads_title)
             })()
         };
         match ran {
@@ -1401,6 +1405,9 @@ impl Presenting {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
         };
+        // Hold swap_lock across back-buffer lookup, present-queue submission, and Present
+        // so the title's direct present path and the FG pacer never race on the same back buffer.
+        let _swap = crate::host::swap_lock();
         // SAFETY: our swap chain.
         let back = unsafe {
             let index = self.swap_chain.GetCurrentBackBufferIndex();
@@ -1414,7 +1421,8 @@ impl Presenting {
             && crate::planes::aspect_viewport(size).is_none();
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
-        let ran = self.run(host, CARD_SHOWN, |list, _| {
+        // Only frame generation's own pictures and the panel: not held behind the title's work.
+        let ran = self.run(host, CARD_SHOWN, false, |list, _| {
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
                 if *state != next {
@@ -2057,7 +2065,12 @@ pub(crate) fn present(
         // Half the last step and half the one before: one long frame does
         // not double the next frame's steps.
         let step = clamp_step(p.step);
-        p.interval = (p.interval + step) / 2;
+        let smoothed = (p.interval + step) / 2;
+        if p.steps.len() == STEPS_KEPT {
+            p.steps.pop_front();
+        }
+        p.steps.push_back(step);
+        p.interval = paced_interval(&p.steps, smoothed);
     }
     let inputs = held(&SUBMITTED).take();
     // Why this frame is presented as it is, if it is.
@@ -2136,7 +2149,7 @@ pub(crate) fn present(
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
-    let ran = p.run(host, CARD_KEPT, |list, zones| {
+    let ran = p.run(host, CARD_KEPT, true, |list, zones| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
             feature = made.clone().flatten();
@@ -2377,6 +2390,42 @@ fn pace_from_made() -> bool {
 /// Clamps a measured title frame step before smoothing into `Presenting::interval`.
 fn clamp_step(step: Duration) -> Duration {
     step.clamp(Duration::from_millis(4), Duration::from_millis(160))
+}
+
+/// How many of the title's last frame steps [`paced_interval`] looks at.
+const STEPS_KEPT: usize = 16;
+
+/// The interval the pictures of a frame are spread over: the smoothed step, but no longer than a short one of
+/// the last [`STEPS_KEPT`] (the third shortest of 16, so one stray short step does not count). Spread over the
+/// average, the title's own picture comes near the end of the step, and about every other frame of a title that
+/// does not hold its cap comes before it was shown: it is then shown late, at once with the next frame's first
+/// picture. A title at its cap has steps that hardly vary: nothing changes there.
+/// `LARP_FG_PACE_SHORT=0` spreads over the smoothed step, as before.
+fn paced_interval(steps: &VecDeque<Duration>, smoothed: Duration) -> Duration {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var("LARP_FG_PACE_SHORT").map_or(true, |v| v.trim() != "0"));
+    if !on || steps.len() < 4 {
+        return smoothed;
+    }
+    let mut sorted: Vec<Duration> = steps.iter().copied().collect();
+    sorted.sort_unstable();
+    smoothed.min(sorted[sorted.len() / 8])
+}
+
+#[cfg(test)]
+#[test]
+fn paced_interval_follows_short_steps_only_when_they_vary() {
+    let ms = |v: u64| Duration::from_micros(v * 100);
+    // At a held cap of 30: unchanged within a fraction of a millisecond.
+    let steady: VecDeque<_> = [333, 334, 332, 333, 335, 333, 331, 334].map(ms).into();
+    let got = paced_interval(&steady, ms(333));
+    assert!(got >= ms(331) && got <= ms(333), "{got:?}");
+    // A title running below cap: a short step, not the average.
+    let uneven: VecDeque<_> = [250, 210, 280, 230, 215, 260, 240, 220, 270, 225, 212, 245, 235, 265, 218, 250].map(ms).into();
+    assert_eq!(paced_interval(&uneven, ms(240)), ms(215));
+    // Too few steps yet: the smoothed one.
+    let few: VecDeque<_> = [250, 210].map(ms).into();
+    assert_eq!(paced_interval(&few, ms(230)), ms(230));
 }
 
 /// Maximum fence-wait / schedule-shift budget for `pacer()`'s anchor.
