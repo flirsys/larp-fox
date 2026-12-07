@@ -199,6 +199,15 @@ struct Store {
     /// for the run's store, given outright by tests so that none of them
     /// depends on `LARP_PIPELINE_BLOBS_MEMORY_MB` in the environment.
     retained_cap: u64,
+    /// Test-only hook invoked inside [`keep`] right after inserting into
+    /// `pending` (while still holding `pending`'s mutex) to deterministically
+    /// test concurrent reader publication ordering.
+    #[cfg(test)]
+    keep_after_insert_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Test-only hook invoked inside [`read`] right after loading
+    /// `pending_count` to prove a concurrent reader observed the positive count.
+    #[cfg(test)]
+    read_count_hook: Mutex<Option<Arc<dyn Fn(usize) + Send + Sync>>>,
 }
 
 /// The blobs retained in process with no folder for them ([`retain`]):
@@ -274,6 +283,10 @@ impl Store {
             disk_index: Arc::new(OnceLock::new()),
             retained: Mutex::default(),
             retained_cap,
+            #[cfg(test)]
+            keep_after_insert_hook: Mutex::new(None),
+            #[cfg(test)]
+            read_count_hook: Mutex::new(None),
         }
     }
 
@@ -804,7 +817,12 @@ impl Found {
 
 /// The entry named `name`: still in the writer's queue, or on disk.
 fn read(store: &Store, name: &str) -> Found {
-    if store.pending_count.load(Ordering::Acquire) > 0
+    let pending_count = store.pending_count.load(Ordering::Acquire);
+    #[cfg(test)]
+    if let Some(hook) = store.read_count_hook.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        hook(pending_count);
+    }
+    if pending_count > 0
         && let Some(blob) = store.pending.lock().unwrap_or_else(|e| e.into_inner()).get(name)
     {
         return Found::Pending(blob.clone());
@@ -1091,11 +1109,29 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
     let Some(dir) = &store.entries else {
         let mut retained = store.retained.lock().unwrap_or_else(|e| e.into_inner());
+        // Publish a positive count before inserting into `pending` so a
+        // concurrent reader loading `pending_count` cannot skip the mutex
+        // while the entry is being inserted.
+        if store.retained_cap > 0 && blob.len() as u64 <= store.retained_cap {
+            store.pending_count.store(pending.len().saturating_add(1), Ordering::Release);
+        }
         retain(&mut pending, &mut retained, name, blob, store.retained_cap);
+        #[cfg(test)]
+        if let Some(hook) = store.keep_after_insert_hook.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            hook();
+        }
         store.pending_count.store(pending.len(), Ordering::Release);
         return;
     };
+    // Publish a positive count before inserting into `pending` (while holding
+    // `pending`'s mutex) so a lock-free `pending_count` load in `read()` /
+    // `on_disk()` can never observe 0 once the entry is visible in the map.
+    store.pending_count.store(pending.len().saturating_add(1), Ordering::Release);
     pending.insert(name.to_owned(), blob.clone());
+    #[cfg(test)]
+    if let Some(hook) = store.keep_after_insert_hook.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        hook();
+    }
     store.pending_count.store(pending.len(), Ordering::Release);
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
     if !send(Job::Entry {
@@ -1179,12 +1215,16 @@ fn send(job: Job) -> bool {
 
 /// Writes the entry named `name` (the writer's thread): to a temporary
 /// name beside it, renamed over it when whole. Returns `true` if a complete
-/// file is present on disk after the call.
+/// blob file (`len > HEADER`) is present on disk after the call.
 fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) -> bool {
     let _zone = larp_tracy::zone!("pipeline blob: write");
     let path = path_of(dir, name);
-    if !replace && path.is_file() {
-        return true;
+    if !replace {
+        if let Ok(meta) = std::fs::metadata(&path)
+            && meta.is_file()
+        {
+            return meta.len() > HEADER as u64;
+        }
     }
     let began = Instant::now();
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));

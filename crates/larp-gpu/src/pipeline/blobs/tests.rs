@@ -593,3 +593,123 @@ fn compile_gate_bounds_concurrent_cold_compiles() {
     assert_eq!(active.load(SeqCst), 0);
     assert_eq!(peak.load(SeqCst), 2, "concurrent cold compiles must stay within the gate limit");
 }
+
+#[test]
+fn non_replacing_write_over_short_file_does_not_index_key() {
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    let path = entry(&store);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, b"short").unwrap();
+
+    store.prime_disk_index();
+    let pso_key = hex16(PSO).unwrap();
+    assert!(!store.on_disk(PSO));
+    assert!(!store.on_disk_bytes(&pso_key));
+
+    // Process a `replace = false` write through the real writer thread while
+    // the short file is in place: `write()` must not index the truncated file.
+    keep(&store, PSO, Arc::from(BLOB_A), false);
+    let began = Instant::now();
+    while !store.pending.lock().unwrap().is_empty() {
+        assert!(began.elapsed() < HANG_GUARD, "writer did not drain");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(fs::read(&path).unwrap(), b"short");
+    assert!(!store.on_disk(PSO), "short file must not be indexed after replace=false write");
+    assert!(!store.on_disk_bytes(&pso_key));
+
+    // A replacing write repairs the file and indexes the key.
+    keep(&store, PSO, Arc::from(BLOB_A), true);
+    await_persistence(&store, BLOB_A);
+    assert!(store.on_disk(PSO));
+    assert!(store.on_disk_bytes(&pso_key));
+}
+
+#[test]
+fn concurrent_reader_cannot_miss_pending_blob_during_keep_publication() {
+    struct Handshake {
+        in_keep_after_insert: bool,
+        reader_observed: Option<usize>,
+    }
+
+    for disk_backed in [true, false] {
+        let scratch = Scratch::new();
+        let store = if disk_backed {
+            disk(&scratch.0, A)
+        } else {
+            Store::new(&scratch.0, Scope::NativeWindows(None), CAP)
+        };
+        let gate = Arc::new((
+            Mutex::new(Handshake {
+                in_keep_after_insert: false,
+                reader_observed: None,
+            }),
+            Condvar::new(),
+        ));
+
+        let writer_gate = Arc::clone(&gate);
+        *store.keep_after_insert_hook.lock().unwrap() = Some(Arc::new(move || {
+            let (lock, cv) = &*writer_gate;
+            let mut st = lock.lock().unwrap();
+            st.in_keep_after_insert = true;
+            cv.notify_all();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while st.reader_observed.is_none() {
+                let rest = deadline.saturating_duration_since(Instant::now());
+                if rest.is_zero() {
+                    break;
+                }
+                let (guard, _) = cv.wait_timeout(st, rest).unwrap();
+                st = guard;
+            }
+            assert!(
+                st.reader_observed.is_some(),
+                "timed out waiting for concurrent reader to inspect pending_count (disk_backed={disk_backed})"
+            );
+        }));
+
+        let reader_gate = Arc::clone(&gate);
+        *store.read_count_hook.lock().unwrap() = Some(Arc::new(move |count| {
+            let (lock, cv) = &*reader_gate;
+            let mut st = lock.lock().unwrap();
+            st.reader_observed = Some(count);
+            cv.notify_all();
+        }));
+
+        let found = std::thread::scope(|s| {
+            let reader_store = &store;
+            let wait_gate = Arc::clone(&gate);
+            let reader = s.spawn(move || {
+                let (lock, cv) = &*wait_gate;
+                let mut st = lock.lock().unwrap();
+                while !st.in_keep_after_insert {
+                    st = cv.wait(st).unwrap();
+                }
+                drop(st);
+                read(reader_store, PSO)
+            });
+
+            keep(&store, PSO, Arc::from(BLOB_A), false);
+            reader.join().unwrap()
+        });
+
+        *store.keep_after_insert_hook.lock().unwrap() = None;
+        *store.read_count_hook.lock().unwrap() = None;
+
+        let observed = gate.0.lock().unwrap().reader_observed;
+        assert_eq!(
+            observed,
+            Some(1),
+            "reader must observe positive pending_count before map lock (disk_backed={disk_backed})"
+        );
+        assert_eq!(
+            found.as_slice(),
+            Some(BLOB_A),
+            "concurrent reader must not miss pending blob (disk_backed={disk_backed})"
+        );
+        if disk_backed {
+            await_persistence(&store, BLOB_A);
+        }
+    }
+}
