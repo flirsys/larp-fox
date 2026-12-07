@@ -2093,14 +2093,20 @@ fn memory_cap(ram_gib: Option<u64>) -> usize {
 }
 
 /// How many workers make pipelines while the title is held at its menu
-/// ([`holding_input`]): one for each logical processor, up to 24. Cold D3D12
-/// driver compiles (`create(None)`) are bounded separately by
+/// ([`holding_input`]): one for each logical processor, up to 24, on machines
+/// with at least 16 GiB of RAM (reported as >12 GiB). Cold D3D12 driver
+/// compiles (`create(None)`) are bounded separately by
 /// [`super::blobs::set_compile_limit`] to [`memory_cap`], so cached blob loads
-/// and shader translations use all logical processors even on 16-24 GiB PCs.
-/// The title draws its menu and nothing else then, and the workers stay below
-/// its threads' priority.
+/// and shader translations use all logical processors on 16-24 GiB PCs. On
+/// low-RAM (<=12 GiB, e.g. 8 GiB reported as 7) or unknown-RAM hosts, the
+/// previous `memory_cap` worker limit stays in place to avoid paging pressure.
 fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
-    logical.clamp(2, 24).max(default_workers_for(logical, ram_gib))
+    let target = if ram_gib.is_none_or(|gb| gb <= 12) {
+        logical.clamp(2, 24).min(memory_cap(ram_gib))
+    } else {
+        logical.clamp(2, 24)
+    };
+    target.max(default_workers_for(logical, ram_gib))
 }
 
 /// Whether worker `index` leaves: one of those only the hold has
@@ -2812,11 +2818,17 @@ mod tests {
 
     #[test]
     fn the_hold_has_a_worker_for_each_processor_within_the_memory_and_the_extra_leave_after() {
-        // Hold workers scale with logical CPUs up to 24 while cold driver
-        // compiles stay bounded by `memory_cap(ram_gib)`.
-        assert_eq!(hold_workers_for(12, Some(31)), 12);
+        // Hold workers scale with logical CPUs up to 24 on >=16 GiB hosts while
+        // cold driver compiles stay bounded by `memory_cap(ram_gib)`. Low-RAM
+        // (<=12 GiB, e.g. 8 GiB reported as 7) and unknown-RAM hosts keep the
+        // conservative RAM cap.
+        assert_eq!(hold_workers_for(12, Some(7)), 4);
+        assert_eq!(hold_workers_for(12, Some(8)), 4);
+        assert_eq!(hold_workers_for(12, Some(12)), 4);
+        assert_eq!(hold_workers_for(12, None), 8);
         assert_eq!(hold_workers_for(12, Some(15)), 12);
         assert_eq!(hold_workers_for(12, Some(23)), 12);
+        assert_eq!(hold_workers_for(12, Some(31)), 12);
         assert_eq!(hold_workers_for(16, Some(31)), 16);
         assert_eq!(hold_workers_for(32, Some(63)), 24);
         assert_eq!(hold_workers_for(64, Some(255)), 24);
