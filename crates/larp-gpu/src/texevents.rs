@@ -956,28 +956,51 @@ fn read_late(late: &Late, by_drain: bool) {
     }
 }
 
-/// Hands `late` to the texture thread, started at the first one. Without
-/// the thread the drain reads it.
+/// Hands `late` to the texture worker pool, started at the first one. Without
+/// any worker thread the drain reads it.
 fn send_late(late: &Arc<Late>) {
-    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
-    let thread = THREAD.get_or_init(|| {
-        let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
-        let work = move || {
-            crate::host::frame_thread();
-            for late in receive {
-                read_late(&late, false);
-            }
-        };
-        match std::thread::Builder::new().name("larp-textures".into()).spawn(work) {
-            Ok(_) => Some(Mutex::new(send)),
-            Err(e) => {
-                tracing::warn!("texture events: no texture thread, the drains read the textures' bytes: {e}");
-                None
+    type WorkQueue = (Mutex<std::collections::VecDeque<Arc<Late>>>, std::sync::Condvar);
+    static POOL: OnceLock<Option<Arc<WorkQueue>>> = OnceLock::new();
+    let pool = POOL.get_or_init(|| {
+        let workers = (std::thread::available_parallelism().map_or(2, |n| n.get()) / 4).clamp(2, 4);
+        let shared: Arc<WorkQueue> = Arc::new((Mutex::new(std::collections::VecDeque::new()), std::sync::Condvar::new()));
+        let mut spawned = 0usize;
+        for id in 0..workers {
+            let q = shared.clone();
+            let work = move || {
+                crate::host::frame_thread();
+                let (lock, cv) = &*q;
+                loop {
+                    let late = {
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while guard.is_empty() {
+                            guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                        guard.pop_front()
+                    };
+                    if let Some(late) = late {
+                        read_late(&late, false);
+                    }
+                }
+            };
+            match std::thread::Builder::new().name(format!("larp-textures-{id}")).spawn(work) {
+                Ok(_) => spawned += 1,
+                Err(e) => {
+                    tracing::warn!(worker = id, "texture events: could not spawn texture worker thread: {e}");
+                }
             }
         }
+        if spawned == 0 {
+            tracing::warn!("texture events: no texture worker threads, the drains read the textures' bytes");
+            None
+        } else {
+            Some(shared)
+        }
     });
-    if let Some(send) = thread {
-        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
+    if let Some(shared) = pool {
+        let (lock, cv) = &**shared;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).push_back(late.clone());
+        cv.notify_one();
     }
 }
 
@@ -3661,11 +3684,26 @@ pub(crate) fn take() -> Option<Drained> {
     // where a release of its memory still finds it: the drain reads those
     // the texture thread has not reached, and waits for the one it is in.
     let (pending, mirrors, unbind) = loop {
-        let unread: Vec<Arc<Late>> = with_queue(|q| {
-            let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
-            q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
+        // Two-pass drain: claim `Waiting` items first in reverse order (workers
+        // pop FIFO from the front, so the drain works from the back with zero
+        // collision and never blocks head-of-line on a `Reading` item's condvar
+        // while other `Waiting` items have not even started detiling).
+        let (waiting, reading): (Vec<Arc<Late>>, Vec<Arc<Late>>) = with_queue(|q| {
+            let mut w = Vec::new();
+            let mut r = Vec::new();
+            for p in &q.uploads {
+                match *p.late.state() {
+                    Bytes::Waiting => w.push(p.late.clone()),
+                    Bytes::Reading => r.push(p.late.clone()),
+                    _ => {}
+                }
+            }
+            (w, r)
         });
-        for late in &unread {
+        for late in waiting.iter().rev() {
+            read_late(late, true);
+        }
+        for late in &reading {
             read_late(late, true);
         }
         let taken = with_queue(|q| {

@@ -4208,9 +4208,6 @@ fn clear_bufobj_mirror(shadow: &Shadow) {
 fn bufobj_dirty_spans(prev: &[u8], cur: &[u8], out: &mut Vec<(usize, usize)>) {
     debug_assert_eq!(prev.len(), cur.len());
     out.clear();
-    if prev == cur {
-        return;
-    }
     let len = cur.len();
     let mut pos = 0usize;
     while pos < len {
@@ -4369,26 +4366,29 @@ fn owned_upload_bufobj_written(shadow: &Arc<Shadow>, object: &Arc<crate::bufobj:
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
         let outcome = DIFF_SCRATCH.with(|cell| {
             let (cur, spans) = &mut *cell.borrow_mut();
-            cur.resize(len, 0);
-            let readable = crate::host::read_title(shadow.start as *const u8, cur);
+            // Grow lazily without shrinking between large and small buffers:
+            // `len` is bounded by `BUFOBJ_DIFF_MAX` (8 MiB), so reusing the
+            // committed backing avoids VirtualAlloc/VirtualFree + page-fault
+            // storms and redundant zero-fills on alternating buffer sizes.
+            if cur.len() < len {
+                cur.resize(len, 0);
+            }
+            let cur_slice = &mut cur[..len];
+            let readable = crate::host::read_title(shadow.start as *const u8, cur_slice);
             let mut mirror = shadow.bufobj_mirror.lock().unwrap_or_else(|e| e.into_inner());
             if !readable {
                 if let Some(old) = mirror.take() {
                     release_bufobj_mirror_bytes(old.len() as u64);
                 }
-                cur.fill(0);
+                cur_slice.fill(0);
                 spans.clear();
                 spans.push((0, len));
             } else if let Some(prev) = mirror.as_deref()
                 && prev.len() == len
             {
-                bufobj_dirty_spans(prev, cur, spans);
+                bufobj_dirty_spans(prev, cur_slice, spans);
                 if spans.is_empty() {
-                    crate::bufobj::sent_partial(object, cur, 0);
-                    if cur.capacity() > (1 << 20) && len.saturating_mul(4) < cur.capacity() {
-                        cur.clear();
-                        cur.shrink_to_fit();
-                    }
+                    crate::bufobj::sent_partial(object, cur_slice, 0);
                     return Ok(false);
                 }
             } else {
@@ -4408,17 +4408,17 @@ fn owned_upload_bufobj_written(shadow: &Arc<Shadow>, object: &Arc<crate::bufobj:
                 if let Some(prev) = mirror.as_deref_mut().filter(|p| p.len() == len) {
                     for &(a, b) in spans.iter() {
                         let n = b - a;
-                        prev[a..b].copy_from_slice(&cur[a..b]);
-                        into[cursor..cursor + n].copy_from_slice(&cur[a..b]);
+                        prev[a..b].copy_from_slice(&cur_slice[a..b]);
+                        into[cursor..cursor + n].copy_from_slice(&cur_slice[a..b]);
                         cursor += n;
                     }
                 } else {
-                    into.copy_from_slice(cur);
+                    into.copy_from_slice(cur_slice);
                     if let Some(old) = mirror.take() {
                         release_bufobj_mirror_bytes(old.len() as u64);
                     }
                     if try_reserve_bufobj_mirror_bytes(len as u64) {
-                        *mirror = Some(cur.clone());
+                        *mirror = Some(cur_slice.to_vec());
                     }
                 }
             } else {
@@ -4436,7 +4436,7 @@ fn owned_upload_bufobj_written(shadow: &Arc<Shadow>, object: &Arc<crate::bufobj:
                 }
                 OwnedSpans::Parts(parts)
             };
-            crate::bufobj::sent_partial(object, cur, dirty_len as u64);
+            crate::bufobj::sent_partial(object, cur_slice, dirty_len as u64);
             sends.sends.push(OwnedSend {
                 copy: shadow.clone(),
                 upload,
@@ -4444,10 +4444,6 @@ fn owned_upload_bufobj_written(shadow: &Arc<Shadow>, object: &Arc<crate::bufobj:
                 arena,
             });
             OWNED_WAITING.store(true, Ordering::Release);
-            if cur.capacity() > (1 << 20) && len.saturating_mul(4) < cur.capacity() {
-                cur.clear();
-                cur.shrink_to_fit();
-            }
             Ok(true)
         });
         match outcome {

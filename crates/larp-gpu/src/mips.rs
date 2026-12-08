@@ -229,6 +229,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
+#[cfg(test)]
 use std::sync::mpsc;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -1097,6 +1098,12 @@ pub fn landed(into: Destination, ok: bool) {
             return;
         }
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
+            // Pre-create the D3D12 placed host texture on the storage worker
+            // thread so `Host::mips_send` hits an initialized `OnceLock`
+            // instead of stalling the submitting thread on D3D12MA allocation.
+            if crate::host::host().is_some() {
+                let _ = hosted.texture(crate::texevents::Maker::Thread);
+            }
             let image = shifted_image(image);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
             (id, d, shape, new, origin)
@@ -2071,6 +2078,10 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         (Some(shape), Some(hosted)) if !bytes.is_empty() => {
             record.shown = Some((0, shape.clone(), hosted.clone()));
             if job.is_none() {
+                // Pre-create the host texture off the submitting thread.
+                if crate::host::host().is_some() {
+                    let _ = hosted.texture(crate::texevents::Maker::Thread);
+                }
                 // The placing thread's own detile: the shape's whole level
                 // set, from the bytes where the layout puts them.
                 let mips = shape.layout().desc.mips;
@@ -2271,51 +2282,66 @@ fn loading_for<'a>(m: &'a mut Mips, handle: u64, land: &Arc<Land>) -> Option<&'a
     l.landing.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, land)).then_some(l)
 }
 
-/// Sends a job to the detile thread (`larp-detile`, started at the first
-/// one), or gives it back (`Err`) where the thread never started or the
-/// send failed: the caller runs it itself, on the placing thread. (The
-/// thread never leaves its `for` loop — its body catches panics and its
-/// sender lives for the process — so a failure here is a spawn that
-/// failed after all, or none at all; no job of a living thread is ever
-/// stranded, and with it no landing is never told.)
+/// Sends a job to the detile worker pool (`larp-detile-*`, started at the first
+/// one), or gives it back (`Err`) where no worker started: the caller runs it
+/// itself, on the placing thread.
 fn send_detile(job: Job) -> Result<(), Job> {
-    static THREAD: OnceLock<Option<Mutex<mpsc::Sender<Job>>>> = OnceLock::new();
-    let thread = THREAD.get_or_init(|| {
-        let (send, receive) = mpsc::channel::<Job>();
-        let work = move || {
-            crate::host::frame_thread();
-            for job in receive {
-                // One job's panic must not take the thread down: the jobs
-                // behind it would strand their landings, and their staged
-                // bytes would never come back to the budget. Whatever
-                // became of the job — landed, skipped, or lost to a panic
-                // — its record stops sending readers to wait
-                // ([`detile_failed`]), its bytes are back, and its
-                // landing is told.
-                let landed =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_detile(&job))).is_ok();
-                if !landed {
-                    detile_failed(job.handle, &job.land);
+    type DetileQueue = (Mutex<VecDeque<Job>>, Condvar);
+    static POOL: OnceLock<Option<Arc<DetileQueue>>> = OnceLock::new();
+    let pool = POOL.get_or_init(|| {
+        let workers = (std::thread::available_parallelism().map_or(2, |n| n.get()) / 4).clamp(2, 4);
+        let shared: Arc<DetileQueue> = Arc::new((Mutex::new(VecDeque::new()), Condvar::new()));
+        let mut spawned = 0usize;
+        for id in 0..workers {
+            let q = shared.clone();
+            let work = move || {
+                crate::host::frame_thread();
+                let (lock, cv) = &*q;
+                loop {
+                    let job = {
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while guard.is_empty() {
+                            guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                        guard.pop_front()
+                    };
+                    let Some(job) = job else { continue };
+                    let landed =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_detile(&job))).is_ok();
+                    if !landed {
+                        detile_failed(job.handle, &job.land);
+                    }
+                    STAGED.fetch_sub(job.size, Relaxed);
+                    job.land.land();
                 }
-                STAGED.fetch_sub(job.size, Relaxed);
-                job.land.land();
-            }
-        };
-        match std::thread::Builder::new().name("larp-detile".into()).spawn(work) {
-            Ok(_) => Some(Mutex::new(send)),
-            Err(e) => {
-                tracing::warn!("mips: no detile thread, loaded textures detile on the placing thread: {e}");
-                None
+            };
+            match std::thread::Builder::new().name(format!("larp-detile-{id}")).spawn(work) {
+                Ok(_) => spawned += 1,
+                Err(e) => {
+                    tracing::warn!(worker = id, "mips: could not spawn detile worker thread: {e}");
+                }
             }
         }
+        if spawned == 0 {
+            tracing::warn!("mips: no detile threads, loaded textures detile on the placing thread");
+            None
+        } else {
+            Some(shared)
+        }
     });
-    match thread {
-        Some(send) => send_or_take(send, job),
+    match pool {
+        Some(shared) => {
+            let (lock, cv) = &**shared;
+            lock.lock().unwrap_or_else(|e| e.into_inner()).push_back(job);
+            cv.notify_one();
+            Ok(())
+        }
         None => Err(job),
     }
 }
 
 /// Sends `value`, or gives it back (`Err`) where the receiver is gone.
+#[cfg(test)]
 fn send_or_take<T>(send: &Mutex<mpsc::Sender<T>>, value: T) -> Result<(), T> {
     let send = send.lock().unwrap_or_else(|e| e.into_inner());
     send.send(value).map_err(|e| e.0)
@@ -2336,6 +2362,11 @@ fn run_detile(job: &Job) {
     let live = with_mips(|m| loading_for(m, job.handle, &job.land).is_some());
     if !live {
         return;
+    }
+    // Pre-create the D3D12 placed host texture on the detile worker thread so
+    // `Host::mips_send` does not stall the submitting thread on D3D12MA.
+    if crate::host::host().is_some() {
+        let _ = job.hosted.texture(crate::texevents::Maker::Thread);
     }
     let d = detile(&job.shape, &job.hosted, (0, job.mips), 0, &job.bytes, false, None, LOADED_BYTES, false);
     let layout = job.shape.layout();

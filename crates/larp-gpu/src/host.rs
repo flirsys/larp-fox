@@ -2271,6 +2271,13 @@ static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
 static PREP_STAGES_US: [std::sync::atomic::AtomicU64; 8] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 
+/// Sub-stage breakdown of `tex` (`[mips, take, drain, due, linger]`) and
+/// `small` (`[sent_obj, take_heap, copy_send, readback, sig]`) in microseconds.
+static TEX_SUB_US: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+static SMALL_SUB_US: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
 /// After submissions: shader-written ranges compared and copied back into
 /// title memory (microseconds, bytes that differed), since the last
 /// frame-rate line.
@@ -9060,6 +9067,7 @@ impl Host {
     /// `copy_send_refs` submission with zero per-copy COM clones and batched retirement.
     fn small_and_heap_send(&self, number: u64, coalesce: Option<&mut PreludeSends>) {
         let _zone = larp_tracy::zone!("small_and_heap_send");
+        let t0 = std::time::Instant::now();
         let zeros = crate::ownedslab::take_zeros();
         let pieces = crate::pieces::take(number);
         let owned_all = if crate::shadow::owned_sends_waiting() {
@@ -9075,6 +9083,8 @@ impl Host {
         } else {
             None
         };
+        let t1 = std::time::Instant::now();
+        SMALL_SUB_US[1].fetch_add((t1 - t0).as_micros() as u64, Ordering::Relaxed);
         let zero_count = zeros.as_ref().map_or(0, |(_, items)| items.len());
         let up_copies: usize = up.iter().map(|send| send.spans.copy_count()).sum();
         let total = zero_count + pieces.len() + up_copies + heap.as_ref().map_or(0, |(q, _)| q.len());
@@ -9172,7 +9182,10 @@ impl Host {
                 retire_release(retired_bytes, (retired_up, retired_shadows));
             }
         }
+        let t2 = std::time::Instant::now();
+        SMALL_SUB_US[2].fetch_add((t2 - t1).as_micros() as u64, Ordering::Relaxed);
         self.readback_up_send(number, owned, zero_count > 0, coalesce);
+        SMALL_SUB_US[3].fetch_add(t2.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
 
     fn small_send(&self, number: u64, coalesce: Option<&mut PreludeSends>) {
@@ -9662,12 +9675,20 @@ impl Host {
     /// left the registry.
     fn texture_send(&self, number: u64, mut coalesce: Option<&mut PreludeSends>) {
         let _zone = larp_tracy::zone!("texture_send");
+        let t0 = std::time::Instant::now();
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
         self.mips_send(number, coalesce.as_deref_mut());
-        if let Some(drained) = crate::texevents::take() {
+        let t1 = std::time::Instant::now();
+        TEX_SUB_US[0].fetch_add((t1 - t0).as_micros() as u64, Ordering::Relaxed);
+        let drained = crate::texevents::take();
+        let t2 = std::time::Instant::now();
+        TEX_SUB_US[1].fetch_add((t2 - t1).as_micros() as u64, Ordering::Relaxed);
+        if let Some(drained) = drained {
             self.texture_drain(number, drained, coalesce);
         }
+        let t3 = std::time::Instant::now();
+        TEX_SUB_US[2].fetch_add((t3 - t2).as_micros() as u64, Ordering::Relaxed);
         let due = crate::texevents::due();
         if !due.is_empty() {
             let began = std::time::Instant::now();
@@ -9677,6 +9698,8 @@ impl Host {
             }
             crate::texevents::flips_took(began.elapsed().as_micros() as u64);
         }
+        let t4 = std::time::Instant::now();
+        TEX_SUB_US[3].fetch_add((t4 - t3).as_micros() as u64, Ordering::Relaxed);
         // Last, so that a slot held on a released texture is flipped
         // first: the slots whose released texture no list reads any more.
         for (handle, hosted) in crate::texevents::lingered(finished()) {
@@ -9693,6 +9716,7 @@ impl Host {
                 crate::texevents::nulled();
             }
         }
+        TEX_SUB_US[4].fetch_add(t4.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
 
     /// [`Host::texture_send`]'s drain of what the events queued.
@@ -9852,14 +9876,21 @@ impl Host {
             state: D3D12_RESOURCE_STATES,
         }
         // (A texture the host had no memory for has no copy and no state.)
-        fn find(seen: &mut Vec<Seen>, hosted: &std::sync::Arc<Hosted>) -> Option<usize> {
-            if let Some(i) = seen.iter().position(|s| std::sync::Arc::ptr_eq(&s.hosted, hosted)) {
+        fn find(
+            seen: &mut Vec<Seen>,
+            index: &mut FastMap<usize, usize>,
+            hosted: &std::sync::Arc<Hosted>,
+        ) -> Option<usize> {
+            let key = std::sync::Arc::as_ptr(hosted) as usize;
+            if let Some(&i) = index.get(&key) {
                 return Some(i);
             }
             let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
             let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
+            let i = seen.len();
             seen.push(Seen { hosted: hosted.clone(), texture, state });
-            Some(seen.len() - 1)
+            index.insert(key, i);
+            Some(i)
         }
         fn move_to(seen: &mut [Seen], i: usize, state: D3D12_RESOURCE_STATES, barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) {
             if seen[i].state != state {
@@ -9874,6 +9905,7 @@ impl Host {
         };
         crate::cardzones::layer(&list, ahead, "layer: mip handles' copies");
         let mut seen: Vec<Seen> = Vec::new();
+        let mut seen_index: FastMap<usize, usize> = FastMap::default();
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
         let mut arenas = Vec::new();
@@ -9892,10 +9924,11 @@ impl Host {
                             if let Some(a) = arena {
                                 arenas.push(*a);
                             }
-                            let Some(i) = find(&mut seen, into) else { continue };
+                            let Some(i) = find(&mut seen, &mut seen_index, into) else { continue };
                             move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                             if !barriers.is_empty() {
-                                list.ResourceBarrier(&std::mem::take(&mut barriers));
+                                list.ResourceBarrier(&barriers);
+                                barriers.clear();
                             }
                             for &(subresource, footprint) in copies {
                                 let to = D3D12_TEXTURE_COPY_LOCATION {
@@ -9912,13 +9945,17 @@ impl Host {
                             }
                         }
                         Op::Copy { from, into, subresources } => {
-                            let (Some(f), Some(i)) = (find(&mut seen, from), find(&mut seen, into)) else {
+                            let (Some(f), Some(i)) = (
+                                find(&mut seen, &mut seen_index, from),
+                                find(&mut seen, &mut seen_index, into),
+                            ) else {
                                 continue;
                             };
                             move_to(&mut seen, f, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
                             move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                             if !barriers.is_empty() {
-                                list.ResourceBarrier(&std::mem::take(&mut barriers));
+                                list.ResourceBarrier(&barriers);
+                                barriers.clear();
                             }
                             for &(source, destination) in subresources {
                                 let to = D3D12_TEXTURE_COPY_LOCATION {
@@ -9935,7 +9972,7 @@ impl Host {
                             }
                         }
                         Op::Shows { handle, hosted } => {
-                            let _ = find(&mut seen, hosted);
+                            let _ = find(&mut seen, &mut seen_index, hosted);
                             shows.push((*handle, hosted.clone()));
                         }
                     }
@@ -12738,6 +12775,8 @@ impl Host {
         });
         #[cfg(feature = "diagnostics")]
         crate::bufobj::check::sweep();
+        let t_sent_obj_end = std::time::Instant::now();
+        SMALL_SUB_US[0].fetch_add((t_sent_obj_end - t_small).as_micros() as u64, Ordering::Relaxed);
         // Taken buffers' and buffer objects' bytes
         // (`crate::shadow::owned_sends`): up ahead of everything.
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
@@ -12757,8 +12796,10 @@ impl Host {
         // Signal the copy fence immediately after all copy uploads for this
         // submission are sent so the copy queue completes and signals
         // concurrently with sparse/card_before/Touch::of prep work.
+        let t_sig = std::time::Instant::now();
         self.signal_copies();
         let t_sparse = std::time::Instant::now();
+        SMALL_SUB_US[4].fetch_add((t_sparse - t_sig).as_micros() as u64, Ordering::Relaxed);
         PREP_STAGES_US[5].fetch_add((t_sparse - t_small).as_micros() as u64, Ordering::Relaxed);
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
@@ -16893,12 +16934,18 @@ impl Meter {
             }
             crate::reflex::line();
             let ps_raw = [0, 1, 2, 3, 4, 5, 6, 7].map(|i| PREP_STAGES_US[i].swap(0, Ordering::Relaxed));
+            let ts_raw = [0, 1, 2, 3, 4].map(|i| TEX_SUB_US[i].swap(0, Ordering::Relaxed));
+            let ss_raw = [0, 1, 2, 3, 4].map(|i| SMALL_SUB_US[i].swap(0, Ordering::Relaxed));
             if ps_raw.iter().any(|&v| v > 0) {
                 let denom = 1000.0 * line_frames.max(1.0);
                 let ps = ps_raw.map(|v| v as f64 / denom);
+                let ts = ts_raw.map(|v| v as f64 / denom);
+                let ss = ss_raw.map(|v| v as f64 / denom);
                 tracing::info!(
-                    "  prep stages (ms/frame): ask={:.2} steps={:.2} flush={:.2} snap={:.2} tex={:.2} small={:.2} sparse={:.2} card={:.2}",
-                    ps[0], ps[1], ps[2], ps[3], ps[4], ps[5], ps[6], ps[7]
+                    "  prep stages (ms/frame): ask={:.2} steps={:.2} flush={:.2} snap={:.2} tex={:.2} small={:.2} sparse={:.2} card={:.2} | tex[mips={:.2} take={:.2} drain={:.2} due={:.2} linger={:.2}] | small[sent_obj={:.2} take_heap={:.2} copy_send={:.2} readback={:.2} sig={:.2}]",
+                    ps[0], ps[1], ps[2], ps[3], ps[4], ps[5], ps[6], ps[7],
+                    ts[0], ts[1], ts[2], ts[3], ts[4],
+                    ss[0], ss[1], ss[2], ss[3], ss[4],
                 );
             }
             crate::list::record_priority_line();

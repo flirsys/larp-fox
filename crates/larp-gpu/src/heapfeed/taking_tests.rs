@@ -24,8 +24,9 @@ fn title(len: usize, byte: u8) -> Vec<AtomicU8> {
 /// Title bytes `[from, to)` of `title` queued, in `made` where there is some.
 fn queue(feed: &mut Feed, title: &[AtomicU8], from: usize, to: usize, made: Option<Made>) -> Result<Owed, Want> {
     let start = title.as_ptr() as usize;
+    let end = start + title.len();
     let mut made = made;
-    feed.queue(start, start + from, start + to, &mut made).map(|owed| owed.expect("no check in a test"))
+    feed.queue(start, end, start + from, start + to, &mut made).map(|owed| owed.expect("no check in a test"))
 }
 
 /// What a drained copy would send, read as plain memory: only the drain
@@ -415,9 +416,9 @@ fn overlapping_announcements_with_late_takers_all_arrive() {
         let mut feed = Feed::new();
         queue(&mut feed, &title, 0, 1, Some(made)).ok().unwrap().take();
         feed.drain(&unfinished, Vec::new(), 0);
-        // Under the one lock, beside the feed: what each place must hold at
-        // least, the title's bytes when it was queued.
-        let locked = Mutex::new((feed, Vec::<Vec<u8>>::new()));
+        // Under the one lock, beside the feed: what each announcement's range
+        // must hold at least once this drain's copies have run on the card.
+        let locked = Mutex::new((feed, Vec::<(usize, Vec<u8>)>::new()));
         let (writing, late) = (AtomicUsize::new(THREADS), AtomicUsize::new(0));
         let mut over = false;
         let mut card = vec![0u8; BYTES];
@@ -442,7 +443,7 @@ fn overlapping_announcements_with_late_takers_all_arrive() {
                         let mut held = locked.lock().unwrap();
                         let (feed, least) = &mut *held;
                         let owed = queue(feed, title, from, to, None).ok().unwrap();
-                        least.push(title[from..to].iter().map(|b| b.load(SeqCst)).collect());
+                        least.push((from, title[from..to].iter().map(|b| b.load(SeqCst)).collect()));
                         let taking = unfinished.begin(feed, owed);
                         drop(held);
                         match random(8) {
@@ -473,17 +474,17 @@ fn overlapping_announcements_with_late_takers_all_arrive() {
                 let (feed, least) = &mut *held;
                 let queued = feed.drain(&unfinished, Vec::new(), 0);
                 let least = std::mem::take(least);
-                let mut waiting = least.iter();
                 for q in &queued {
-                    // Announcements that touch can share one copy, in their order.
-                    let least: Vec<u8> = waiting.by_ref().take(q.pieces as usize).flatten().copied().collect();
-                    places += q.pieces as usize;
                     let bytes = sent(&upload, q);
-                    assert_eq!(bytes.len(), least.len());
-                    assert!(bytes.iter().zip(&least).all(|(b, l)| b >= l), "a write announced before its place is missing");
                     card[q.at as usize..][..bytes.len()].copy_from_slice(&bytes);
                 }
-                assert!(waiting.next().is_none());
+                for (from, expected) in &least {
+                    places += 1;
+                    assert!(
+                        card[*from..][..expected.len()].iter().zip(expected).all(|(b, l)| b >= l),
+                        "a write announced before its place is missing"
+                    );
+                }
                 drop(held);
                 std::thread::yield_now();
             }
@@ -507,9 +508,9 @@ fn a_drained_queue_is_used_again() {
     let mut made = Some(made);
     let mut seen = Vec::new();
     for round in 0..8 {
-        // Apart from each other, so that they are not joined.
+        // Apart from each other by more than GAP_MOST, so that they are not joined.
         for i in 0..3 {
-            queue(&mut feed, &title, i * 64, i * 64 + 16, made.take()).ok().unwrap().take();
+            queue(&mut feed, &title, i * 8192, i * 8192 + 16, made.take()).ok().unwrap().take();
         }
         let queued = feed.drain(&unfinished, spare.take(), 0);
         assert_eq!(queued.len(), 3, "round {round}");
