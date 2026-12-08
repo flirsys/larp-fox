@@ -530,3 +530,46 @@ fn a_drained_queue_is_used_again() {
     spare.give(Vec::with_capacity(QUEUE_KEPT + 1));
     assert_eq!(spare.take().capacity(), QUEUE_ROOM);
 }
+
+#[test]
+fn interleaved_streams_stay_contiguous_in_upload_memory_for_coalescing() {
+    let mut feed = Feed::new();
+    let unfinished = Unfinished::new();
+    let title: Vec<AtomicU8> = (0..32768).map(|i| AtomicU8::new((i & 0xFF) as u8)).collect();
+    let (made, upload) = fake::arena();
+    // Seed arena once so subsequent calls have `made == None` and use stream slots.
+    queue(&mut feed, &title, 0, 16, Some(made)).ok().unwrap().take();
+    feed.drain(&unfinished, Vec::new(), 0);
+
+    // Interleave 2 disjoint streams (stream A at 0x1000.., stream B at 0x4000..).
+    // Write 1 of each seeds `recent_tails`; write 2 promotes to an 8 KiB sub-block;
+    // write 3 continues contiguously inside that same sub-block even though the
+    // other stream interleaved in between!
+    let a1 = queue(&mut feed, &title, 0x1000, 0x1020, None).ok().unwrap();
+    let b1 = queue(&mut feed, &title, 0x4000, 0x4020, None).ok().unwrap();
+    let a2 = queue(&mut feed, &title, 0x1020, 0x1040, None).ok().unwrap();
+    let b2 = queue(&mut feed, &title, 0x4020, 0x4040, None).ok().unwrap();
+    let a3 = queue(&mut feed, &title, 0x1060, 0x1080, None).ok().unwrap(); // 32B gap from a2
+    let b3 = queue(&mut feed, &title, 0x4040, 0x4060, None).ok().unwrap(); // exact continuation of b2
+    for o in [a1, b1, a2, b2, a3, b3] {
+        o.take();
+    }
+
+    let queued = feed.drain(&unfinished, Vec::new(), 0);
+    assert_eq!(queued.len(), 6);
+    // Promoted stream A entries (2 and 4) must be contiguous in BOTH heap offset and upload offset!
+    assert_eq!(queued[2].at + queued[2].len, queued[4].at);
+    assert_eq!(queued[2].offset + queued[2].len, queued[4].offset);
+    assert_eq!(queued[2].arena, queued[4].arena);
+    // Promoted stream B entries (3 and 5) must be contiguous in BOTH heap offset and upload offset!
+    assert_eq!(queued[3].at + queued[3].len, queued[5].at);
+    assert_eq!(queued[3].offset + queued[3].len, queued[5].offset);
+    assert_eq!(queued[3].arena, queued[5].arena);
+    // And all bytes match title memory!
+    assert_eq!(sent(&upload, &queued[2]), (0x1020..0x1040).map(|i| (i & 0xFF) as u8).collect::<Vec<_>>());
+    assert_eq!(sent(&upload, &queued[4]), (0x1040..0x1080).map(|i| (i & 0xFF) as u8).collect::<Vec<_>>());
+    assert_eq!(sent(&upload, &queued[3]), (0x4020..0x4040).map(|i| (i & 0xFF) as u8).collect::<Vec<_>>());
+    assert_eq!(sent(&upload, &queued[5]), (0x4040..0x4060).map(|i| (i & 0xFF) as u8).collect::<Vec<_>>());
+    // Arena has 0 waiting pieces left after drain (can be trimmed).
+    assert_eq!(trim(&mut feed), 0);
+}

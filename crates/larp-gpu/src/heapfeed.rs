@@ -230,10 +230,48 @@ struct Heap {
 /// submission takes this lock ([`send`]). Where a range needs upload memory
 /// not yet made, the announcement lets the lock go, has it made, takes the
 /// lock again and goes on from that range ([`written`], [`fill`]).
+/// Number of concurrent stream sub-blocks kept inside [`Feed`] so interleaved
+/// sequential announcements from multiple title worker threads stay contiguous
+/// in upload memory and coalesce into single `CopyBufferRegion` calls.
+const STREAM_SLOTS: usize = 8;
+/// Size of each sub-block cut from a 16 MiB staging arena once a stream proves
+/// sequential (2nd consecutive/nearby write).
+const STREAM_BLOCK: u64 = 8 << 10;
+/// Maximum single announcement size routed through a stream sub-block.
+const STREAM_PIECE_MAX: u64 = 2 << 10;
+/// Number of recent unpromoted tails tracked to detect sequential streams
+/// without reserving upload memory on one-off random writes.
+const RECENT_TAILS: usize = 8;
+
+struct StreamSlot {
+    buffer: ID3D12Resource,
+    arena: usize,
+    base_offset: u64,
+    base_data: *mut u8,
+    used: u64,
+    cap: u64,
+    last_end: usize,
+    last_upload_end: u64,
+    stamp: u64,
+}
+
+// SAFETY: `base_data` points into a staging arena's persistent mapping kept
+// alive until `Feed::drain` waits for all `Taking`s and marks the arena taken.
+unsafe impl Send for StreamSlot {}
+
 struct Feed {
     heap: Option<Heap>,
     queued: Vec<Queued>,
     staging: Staging,
+    /// Per-stream 8 KiB upload sub-blocks active in the current submission.
+    streams: Vec<StreamSlot>,
+    /// Recent unpromoted `(last_end, stamp)` tails; a 2nd sequential write
+    /// within `GAP_MOST` promotes the stream into a [`StreamSlot`].
+    recent_tails: [(usize, u64); RECENT_TAILS],
+    /// Arena indices of stream sub-blocks retired mid-submission (released to
+    /// `staging.taken` at `Feed::drain` once all queued copies leave).
+    retired_stream_arenas: Vec<usize>,
+    stream_stamp: u64,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
     cards_own: Vec<(usize, usize)>,
@@ -612,6 +650,10 @@ impl Feed {
             heap: None,
             queued: Vec::new(),
             staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
+            streams: Vec::new(),
+            recent_tails: [(0, 0); RECENT_TAILS],
+            retired_stream_arenas: Vec::new(),
+            stream_stamp: 0,
             cards_own: Vec::new(),
             #[cfg(feature = "diagnostics")]
             regions: Vec::new(),
@@ -633,6 +675,13 @@ impl Feed {
             count(DRAIN_NS, began.elapsed().as_nanos() as u64);
         }
         QUEUED.store(false, Ordering::Release);
+        for slot in self.streams.drain(..) {
+            self.staging.taken(Some(slot.arena), number);
+        }
+        for arena in self.retired_stream_arenas.drain(..) {
+            self.staging.taken(Some(arena), number);
+        }
+        self.recent_tails = [(0, 0); RECENT_TAILS];
         let queued = std::mem::replace(&mut self.queued, next);
         let start = self.heap.as_ref().map_or(0, |heap| heap.start);
         let needs_trim = !self.cards_own.is_empty()
@@ -676,31 +725,194 @@ impl Feed {
     /// come from the same staging arena and touch contiguously in both upload
     /// offset and card-buffer destination.
     fn push_queued(&mut self, buffer: ID3D12Resource, offset: u64, arena: Option<usize>, at: u64, len: u64) {
+        self.push_queued_with_pieces(buffer, offset, arena, at, len, 1);
+    }
+
+    fn push_queued_with_pieces(
+        &mut self,
+        buffer: ID3D12Resource,
+        offset: u64,
+        arena: Option<usize>,
+        at: u64,
+        len: u64,
+        pieces: u32,
+    ) {
         if let Some(prev) = self.queued.last_mut()
             && prev.buffer == buffer
+            && prev.pieces.checked_add(pieces).is_some()
             && let Some(merged_len) =
                 can_coalesce_span(prev.arena, prev.offset, prev.at, prev.len, prev.pieces, arena, offset, at, len)
         {
             prev.len = merged_len;
-            prev.pieces += 1;
+            prev.pieces += pieces;
             return;
         }
         let was_empty = self.queued.is_empty();
-        self.queued.push(Queued { buffer, offset, arena, at, len, pieces: 1 });
+        self.queued.push(Queued { buffer, offset, arena, at, len, pieces });
         if was_empty {
             QUEUED.store(true, Ordering::Release);
         }
     }
 
+    /// Attempts to place a small (`<= STREAM_PIECE_MAX`) announcement into a
+    /// per-stream 64 KiB sub-block so interleaved writes from concurrent title
+    /// threads stay contiguous in both upload offset and heap offset.
+    fn try_queue_stream(&mut self, start: usize, end: usize, from: usize, to: usize) -> Option<Option<Owed>> {
+        let len = (to - from) as u64;
+        if len > STREAM_PIECE_MAX {
+            return None;
+        }
+        let pad = pad_fillable(len, to, end, &self.cards_own).unwrap_or(0);
+        let piece_cut = Staging::piece(len);
+        let piece_bytes = len + pad as u64;
+
+        // 1. Continue an existing stream whose tail reaches `from` (or lies
+        //    within an aligned coalescable gap <= GAP_MOST).
+        let mut full_match: Option<usize> = None;
+        for idx in 0..self.streams.len() {
+            let slot = &self.streams[idx];
+            if from < slot.last_end {
+                continue;
+            }
+            let gap = from - slot.last_end;
+            if gap > GAP_MOST {
+                continue;
+            }
+            if slot.last_upload_end != slot.base_offset + slot.used {
+                continue;
+            }
+            if gap > 0
+                && !(Staging::piece(gap as u64) == gap as u64
+                    && slot.last_end >= start
+                    && from <= end
+                    && disjoint(slot.last_end, from, &self.cards_own))
+            {
+                continue;
+            }
+            let need = gap as u64 + piece_cut;
+            if slot.used + need <= slot.cap {
+                let slot = &mut self.streams[idx];
+                let rel_off = slot.used;
+                slot.used += need;
+                let copy_from = slot.last_end;
+                let total_copy = gap + (to - from) + pad;
+                let upload_off = slot.base_offset + rel_off;
+                // SAFETY: `rel_off + need <= slot.cap` inside the arena mapping.
+                let copy_dst = unsafe { slot.base_data.add(rel_off as usize) };
+                let arena = slot.arena;
+                let buffer = slot.buffer.clone();
+                slot.last_end = to + pad;
+                slot.last_upload_end = upload_off + total_copy as u64;
+                self.stream_stamp += 1;
+                slot.stamp = self.stream_stamp;
+                #[cfg(feature = "diagnostics")]
+                if let Some(model) = &mut self.model {
+                    let beside = &mut model[copy_from - start..copy_from - start + total_copy];
+                    take(copy_from, beside.as_mut_ptr(), total_copy);
+                    // SAFETY: `copy_dst` holds `total_copy` bytes in the sub-block.
+                    unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), copy_dst, total_copy) };
+                    self.push_queued_with_pieces(
+                        buffer,
+                        upload_off,
+                        Some(arena),
+                        (copy_from - start) as u64,
+                        total_copy as u64,
+                        0,
+                    );
+                    return Some(None);
+                }
+                self.push_queued_with_pieces(
+                    buffer,
+                    upload_off,
+                    Some(arena),
+                    (copy_from - start) as u64,
+                    total_copy as u64,
+                    0,
+                );
+                return Some(Some(Owed { src: copy_from, dst: copy_dst, len: total_copy }));
+            }
+            full_match = Some(idx);
+            break;
+        }
+
+        // 2. Only promote a new stream to an 8 KiB sub-block if a recent write
+        //    already ended within `GAP_MOST` of `from` (or an existing stream
+        //    matched and simply filled up). One-off random writes record their
+        //    tail in `recent_tails` and use exact-size direct cuts (zero waste).
+        let promoted = full_match.is_some()
+            || self.recent_tails.iter().any(|&(last_end, stamp)| {
+                stamp != 0 && from >= last_end && from - last_end <= GAP_MOST
+            });
+        if !promoted {
+            self.stream_stamp += 1;
+            let lru = self
+                .recent_tails
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, entry)| entry.1)
+                .map(|(i, _)| i)
+                .unwrap();
+            self.recent_tails[lru] = (to + pad, self.stream_stamp);
+            return None;
+        }
+        let Ok(block) = self.staging.cut(STREAM_BLOCK) else {
+            return None;
+        };
+        let Some(arena) = block.arena else {
+            return None;
+        };
+        if let Some(evict_idx) = full_match {
+            let old = self.streams.swap_remove(evict_idx);
+            self.retired_stream_arenas.push(old.arena);
+        } else if self.streams.len() >= STREAM_SLOTS {
+            let lru_idx = self
+                .streams
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, s)| s.stamp)
+                .map(|(i, _)| i)
+                .unwrap();
+            let old = self.streams.swap_remove(lru_idx);
+            self.retired_stream_arenas.push(old.arena);
+        }
+        let upload_off = block.offset;
+        let copy_dst = block.data;
+        let total_copy = (to - from) + pad;
+        let buffer = block.buffer.clone();
+        self.stream_stamp += 1;
+        self.streams.push(StreamSlot {
+            buffer: block.buffer,
+            arena,
+            base_offset: upload_off,
+            base_data: copy_dst,
+            used: piece_cut,
+            cap: STREAM_BLOCK,
+            last_end: to + pad,
+            last_upload_end: upload_off + piece_bytes,
+            stamp: self.stream_stamp,
+        });
+        #[cfg(feature = "diagnostics")]
+        if let Some(model) = &mut self.model {
+            let beside = &mut model[from - start..from - start + total_copy];
+            take(from, beside.as_mut_ptr(), total_copy);
+            // SAFETY: `copy_dst` holds `total_copy` bytes in the new sub-block.
+            unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), copy_dst, total_copy) };
+            self.push_queued_with_pieces(buffer, upload_off, Some(arena), (from - start) as u64, piece_bytes, 0);
+            return Some(None);
+        }
+        self.push_queued_with_pieces(buffer, upload_off, Some(arena), (from - start) as u64, piece_bytes, 0);
+        Some(Some(Owed { src: from, dst: copy_dst, len: total_copy }))
+    }
+
     /// Upload memory for title bytes `[from, to)` of the heap `[start, end)`,
-    /// and their copy queued; the cut's pad and the gap before it are filled
-    /// where that coalesces consecutive arena copies into one. The bytes are
-    /// owed (`None`: taken already, with the check), to be taken before the
-    /// lock is let go or under [`UNFINISHED`]. `made`: upload memory made for
-    /// this range's [`Want`] with the lock let go, taken first; what of it is
-    /// not used stays there for the caller to drop with the lock let go. `Err`:
-    /// the range needs upload memory not yet made, and nothing was taken or
-    /// queued.
+    /// and their copy queued; small announcements route through per-stream
+    /// 64 KiB sub-blocks so interleaved worker threads still coalesce; larger
+    /// ones cut directly with pad+gap coalescing. The bytes are owed (`None`:
+    /// taken already, with the check), to be taken before the lock is let go or
+    /// under [`UNFINISHED`]. `made`: upload memory made for this range's
+    /// [`Want`] with the lock let go, taken first; what of it is not used stays
+    /// there for the caller to drop with the lock let go. `Err`: the range
+    /// needs upload memory not yet made, and nothing was taken or queued.
     fn queue(
         &mut self,
         start: usize,
@@ -710,6 +922,11 @@ impl Feed {
         made: &mut Option<Made>,
     ) -> Result<Option<Owed>, Want> {
         let len = (to - from) as u64;
+        if made.is_none()
+            && let Some(owed) = self.try_queue_stream(start, end, from, to)
+        {
+            return Ok(owed);
+        }
         // Cut any coalescable gap before the announced piece so both upload
         // offset and destination offset stay contiguous with the previous copy.
         let mut gap: Option<(usize, Piece)> = None;

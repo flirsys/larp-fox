@@ -2277,6 +2277,12 @@ static TEX_SUB_US: [std::sync::atomic::AtomicU64; 5] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 static SMALL_SUB_US: [std::sync::atomic::AtomicU64; 5] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+/// Sub-stage breakdown inside `copy_send`: `[prep, open, rec, exec, retire]` (us)
+/// and copy counts `[in_copies, out_copies, lists]`.
+static COPY_SUB_US: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+static COPY_STAT: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// After submissions: shader-written ranges compared and copied back into
 /// title memory (microseconds, bytes that differed), since the last
@@ -9143,6 +9149,7 @@ impl Host {
             }
             self.copy_send_refs(number, &copies);
             drop(copies);
+            let t_retire = std::time::Instant::now();
             if !pieces.is_empty() {
                 crate::pieces::sent(&pieces);
             }
@@ -9181,6 +9188,7 @@ impl Host {
             if !retired_up.is_empty() || !retired_shadows.is_empty() {
                 retire_release(retired_bytes, (retired_up, retired_shadows));
             }
+            COPY_SUB_US[4].fetch_add(t_retire.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         let t2 = std::time::Instant::now();
         SMALL_SUB_US[2].fetch_add((t2 - t1).as_micros() as u64, Ordering::Relaxed);
@@ -9479,6 +9487,8 @@ impl Host {
         if copies.is_empty() {
             return;
         }
+        let t_prep = std::time::Instant::now();
+        COPY_STAT[0].fetch_add(copies.len() as u64, Ordering::Relaxed);
         let opt = crate::perf_flags::opt_copy_batch();
         let info = |i: usize| {
             let c = &copies[i];
@@ -9486,9 +9496,11 @@ impl Host {
         };
         let mut runs = copy_stream::prepare(copies.len(), info, || copy_runs(copies));
         let count = runs.len();
+        COPY_SUB_US[0].fetch_add(t_prep.elapsed().as_micros() as u64, Ordering::Relaxed);
         if count == 0 {
             return;
         }
+        let mut out_copies: u64 = 0;
         let mut emit_run = |list: &ID3D12GraphicsCommandList, k: usize, local: &mut [u64; 2 * COPY_CLASSES]| {
             runs.emit(k, info, opt, |i, len| {
                 let c = &copies[i];
@@ -9497,13 +9509,16 @@ impl Host {
                 unsafe { list.CopyBufferRegion(c.to, c.at, c.from, c.offset, len) };
                 local[2 * c.class as usize] += 1;
                 local[2 * c.class as usize + 1] += len;
+                out_copies += 1;
             });
         };
         let mut first_list: Option<Small> = None;
         if opt && count > 1 {
+            let t_open = std::time::Instant::now();
             let Some((lease, list)) = self.copy_list() else {
                 fail(format_args!("no list for the copy queue"));
             };
+            COPY_SUB_US[1].fetch_add(t_open.elapsed().as_micros() as u64, Ordering::Relaxed);
             if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
                 let global = D3D12_GLOBAL_BARRIER {
                     SyncBefore: D3D12_BARRIER_SYNC_COPY,
@@ -9522,6 +9537,7 @@ impl Host {
                 // enhanced barrier orders overlapping runs on a COPY queue.
                 let sent = unsafe {
                     crate::submitzones::host(|| -> windows::core::Result<()> {
+                        let t_rec = std::time::Instant::now();
                         for r_idx in 0..count {
                             if r_idx > 0 {
                                 list7.Barrier(&[group]);
@@ -9529,7 +9545,10 @@ impl Host {
                             emit_run(&list, r_idx, &mut local);
                         }
                         list.Close()?;
+                        let t_exec = std::time::Instant::now();
+                        COPY_SUB_US[2].fetch_add((t_exec - t_rec).as_micros() as u64, Ordering::Relaxed);
                         self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                        COPY_SUB_US[3].fetch_add(t_exec.elapsed().as_micros() as u64, Ordering::Relaxed);
                         Ok(())
                     })
                 };
@@ -9542,6 +9561,8 @@ impl Host {
                         COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
                     }
                 }
+                COPY_STAT[1].fetch_add(out_copies, Ordering::Relaxed);
+                COPY_STAT[2].fetch_add(1, Ordering::Relaxed);
                 COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
                 COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
                 return;
@@ -9550,7 +9571,12 @@ impl Host {
             first_list = Some((lease, list));
         }
         for r_idx in 0..count {
-            let Some((lease, list)) = first_list.take().or_else(|| self.copy_list()) else {
+            let Some((lease, list)) = first_list.take().or_else(|| {
+                let t_open = std::time::Instant::now();
+                let res = self.copy_list();
+                COPY_SUB_US[1].fetch_add(t_open.elapsed().as_micros() as u64, Ordering::Relaxed);
+                res
+            }) else {
                 fail(format_args!("no list for the copy queue"));
             };
             let mut local = [0u64; 2 * COPY_CLASSES];
@@ -9558,9 +9584,13 @@ impl Host {
             // caller keeps them until this one has).
             let sent = unsafe {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
+                    let t_rec = std::time::Instant::now();
                     emit_run(&list, r_idx, &mut local);
                     list.Close()?;
+                    let t_exec = std::time::Instant::now();
+                    COPY_SUB_US[2].fetch_add((t_exec - t_rec).as_micros() as u64, Ordering::Relaxed);
                     self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    COPY_SUB_US[3].fetch_add(t_exec.elapsed().as_micros() as u64, Ordering::Relaxed);
                     Ok(())
                 })
             };
@@ -9573,9 +9603,11 @@ impl Host {
                     COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
                 }
             }
+            COPY_STAT[2].fetch_add(1, Ordering::Relaxed);
             COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
             COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
         }
+        COPY_STAT[1].fetch_add(out_copies, Ordering::Relaxed);
     }
 
     /// Signals [`Host::copy_fence`] once behind any unsignalled copy-queue
@@ -16936,16 +16968,22 @@ impl Meter {
             let ps_raw = [0, 1, 2, 3, 4, 5, 6, 7].map(|i| PREP_STAGES_US[i].swap(0, Ordering::Relaxed));
             let ts_raw = [0, 1, 2, 3, 4].map(|i| TEX_SUB_US[i].swap(0, Ordering::Relaxed));
             let ss_raw = [0, 1, 2, 3, 4].map(|i| SMALL_SUB_US[i].swap(0, Ordering::Relaxed));
+            let cs_raw = [0, 1, 2, 3, 4].map(|i| COPY_SUB_US[i].swap(0, Ordering::Relaxed));
+            let cn_raw = [0, 1, 2].map(|i| COPY_STAT[i].swap(0, Ordering::Relaxed));
             if ps_raw.iter().any(|&v| v > 0) {
-                let denom = 1000.0 * line_frames.max(1.0);
+                let lf = line_frames.max(1.0);
+                let denom = 1000.0 * lf;
                 let ps = ps_raw.map(|v| v as f64 / denom);
                 let ts = ts_raw.map(|v| v as f64 / denom);
                 let ss = ss_raw.map(|v| v as f64 / denom);
+                let cs = cs_raw.map(|v| v as f64 / denom);
+                let cn = cn_raw.map(|v| v as f64 / lf);
                 tracing::info!(
-                    "  prep stages (ms/frame): ask={:.2} steps={:.2} flush={:.2} snap={:.2} tex={:.2} small={:.2} sparse={:.2} card={:.2} | tex[mips={:.2} take={:.2} drain={:.2} due={:.2} linger={:.2}] | small[sent_obj={:.2} take_heap={:.2} copy_send={:.2} readback={:.2} sig={:.2}]",
+                    "  prep stages (ms/frame): ask={:.2} steps={:.2} flush={:.2} snap={:.2} tex={:.2} small={:.2} sparse={:.2} card={:.2} | tex[mips={:.2} take={:.2} drain={:.2} due={:.2} linger={:.2}] | small[sent_obj={:.2} take_heap={:.2} copy_send={:.2} readback={:.2} sig={:.2}] | copy[in={:.0} out={:.0} lists={:.1} prep={:.2} open={:.2} rec={:.2} exec={:.2} retire={:.2}]",
                     ps[0], ps[1], ps[2], ps[3], ps[4], ps[5], ps[6], ps[7],
                     ts[0], ts[1], ts[2], ts[3], ts[4],
                     ss[0], ss[1], ss[2], ss[3], ss[4],
+                    cn[0], cn[1], cn[2], cs[0], cs[1], cs[2], cs[3], cs[4],
                 );
             }
             crate::list::record_priority_line();

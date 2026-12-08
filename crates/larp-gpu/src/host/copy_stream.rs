@@ -62,15 +62,57 @@ fn emit(
     run: &mut [usize],
     info: impl Fn(usize) -> Info,
     batch: bool,
-    copy: impl FnMut(usize, u64),
+    mut copy: impl FnMut(usize, u64),
 ) {
-    if batch && run.len() > 2 {
-        run.sort_unstable_by_key(|&i| {
-            let c = info(i);
-            (c.0, c.1, c.2)
-        });
+    if !batch {
+        for &i in run.iter() {
+            copy(i, info(i).4);
+        }
+        return;
     }
-    send(run.iter().copied(), info, batch, copy);
+    if run.len() <= 2 {
+        send(run.iter().copied(), info, true, copy);
+        return;
+    }
+    // Gather `(dst, src, at, off, len, class, orig_idx)` once in linear order
+    // into a reusable TLS buffer so sorting compares flat contiguous tuples
+    // with zero indirect `info(i)` lookups, then coalesce directly without
+    // reading `info(i)` a second time.
+    thread_local! {
+        static SORT_SCRATCH: std::cell::RefCell<Vec<(usize, usize, u64, u64, u64, usize, usize)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    SORT_SCRATCH.with(|cell| {
+        let mut flat = cell.borrow_mut();
+        flat.clear();
+        flat.reserve(run.len());
+        for &i in run.iter() {
+            let (dst, src, at, off, len, class) = info(i);
+            flat.push((dst, src, at, off, len, class, i));
+        }
+        flat.sort_unstable_by_key(|&(dst, src, at, ..)| (dst, src, at));
+        let mut it = flat.iter().copied();
+        let Some((mut dst, mut src, mut at, mut off, mut len, mut class, mut first)) = it.next() else {
+            return;
+        };
+        for (ndst, nsrc, nat, noff, nlen, nclass, idx) in it {
+            if (dst, src, class) == (ndst, nsrc, nclass)
+                && at.checked_add(len) == Some(nat)
+                && off.checked_add(len) == Some(noff)
+                && let Some(total) = len.checked_add(nlen)
+            {
+                len = total;
+            } else {
+                copy(first, len);
+                (dst, src, at, off, len, class, first) = (ndst, nsrc, nat, noff, nlen, nclass, idx);
+            }
+        }
+        copy(first, len);
+        flat.clear();
+        if flat.capacity() > 16384 {
+            flat.shrink_to(4096);
+        }
+    });
 }
 
 // Fold adjacent source and destination spans only within the same barrier
