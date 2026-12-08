@@ -44,10 +44,10 @@
 //! indexed heaps keep what their first use copied.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::Win32::Graphics::Direct3D12::{D3D12_RANGE, ID3D12Resource};
 
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
@@ -133,10 +133,16 @@ pub(crate) struct Shadow {
     /// but its truth is title memory, whose bytes go up to it at its first
     /// use and at each close of a write lock on it.
     uploaded: Option<Arc<crate::bufobj::Object>>,
+    /// When a buffer object copy (`uploaded.is_some()`) is backed by a
+    /// CPU-visible `GPU_UPLOAD` (ReBAR) buffer, its persistent write-combined
+    /// BAR1 mapping for direct CPU writes (bypassing `Staging` and `copy_queue`);
+    /// null on `DEFAULT` heap fallback or diagnostics builds.
+    bufobj_direct: *mut u8,
     /// CPU-side mirror of the bytes last queued to the card for a dynamically
     /// updated `bufobj` shadow (`uploaded.is_some()`), lazily allocated on its
-    /// first `Upload::Written` so static buffer objects pay zero RAM. Accessed
-    /// only under `OWNED_SENDS` so updates stay strictly serialized with sends.
+    /// first `Upload::Written` so static buffer objects pay zero RAM. On the
+    /// `DEFAULT` path accessed under `OWNED_SENDS`; on the direct BAR1 path
+    /// serves as the per-shadow serialization mutex for `First` and `Written`.
     bufobj_mirror: Mutex<Option<Vec<u8>>>,
     /// Of a taken buffer's copy: a readback object (`crate::copyback`),
     /// whose ranges the lists declare written are copied back into title
@@ -2131,6 +2137,7 @@ impl Shadow {
             fed_direct: std::ptr::null_mut(),
             lines: None,
             uploaded: None,
+            bufobj_direct: std::ptr::null_mut(),
             bufobj_mirror: Mutex::new(None),
             readback: None,
             held: Default::default(),
@@ -2368,33 +2375,82 @@ impl Shadow {
         self.uploaded.as_ref()
     }
 
-    /// The copy of the buffer object `object` (`crate::bufobj`): as
-    /// [`Shadow::owned_copy`]'s, a buffer in the card's memory of the
-    /// object's size on 64 KiB, made zeroed (or queued for GPU tail/full
-    /// zeroing when placed in a reused slab range), that no CPU maps;
-    /// counted apart from the copies of memory the GPU owns.
+    /// The copy of the buffer object `object` (`crate::bufobj`): backed by a
+    /// persistently mapped `D3D12_HEAP_TYPE_GPU_UPLOAD` (ReBAR) buffer when
+    /// available so CPU updates write directly over BAR1 without `Staging` or
+    /// `copy_queue` overhead, falling back transparently to `DEFAULT` memory
+    /// (`ownedslab::place` / `uav_buffer`) otherwise.
     /// Returns `(shadow, needs_zero_bytes)`.
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<(Shadow, u64)> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
         let mut needs_zero_bytes = 0u64;
-        let placed_buf = if size > 0 {
-            crate::ownedslab::place(size).and_then(|(heap, offset, needs_zero, placed)| {
-                let buffer = host()?
-                    .uav_buffer_from(&heap, offset, size)
-                    .filter(|buffer| crate::poolheap::hold(buffer, &heap, 0))?;
-                crate::ownedslab::attach(&buffer, placed);
-                if needs_zero {
-                    needs_zero_bytes = size;
+        let mut direct_ptr = std::ptr::null_mut();
+        let h = host()?;
+        let direct_buf = if bufobj_direct_enabled() && h.gpu_upload_supported() {
+            let placed_direct = if size > 0 {
+                crate::ownedslab::place_gpu_upload(size).and_then(|(heap, offset, needs_zero, placed)| {
+                    let buffer = h
+                        .uav_buffer_from(&heap, offset, size)
+                        .filter(|buffer| crate::poolheap::hold(buffer, &heap, 0))?;
+                    let mut ptr = std::ptr::null_mut();
+                    let no_read = D3D12_RANGE { Begin: 0, End: 0 };
+                    // SAFETY: persistent write-combined mapping (CPU writes only).
+                    if unsafe { buffer.Map(0, Some(&no_read), Some(&mut ptr)) }.is_err() || ptr.is_null() {
+                        return None;
+                    }
+                    crate::ownedslab::attach(&buffer, placed);
+                    if needs_zero {
+                        needs_zero_bytes = size;
+                    }
+                    direct_ptr = ptr.cast();
+                    Some(buffer)
+                })
+            } else {
+                None
+            };
+            placed_direct.or_else(|| {
+                let (buffer, ptr) = h.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true)?;
+                if ptr.is_null() {
+                    return None;
                 }
+                needs_zero_bytes = 0;
+                direct_ptr = ptr;
                 Some(buffer)
             })
         } else {
             None
         };
-        let buffer = match placed_buf {
-            Some(buffer) => buffer,
-            None => host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?,
+        let buffer = match direct_buf {
+            Some(buffer) => {
+                static SAID_DIRECT: std::sync::Once = std::sync::Once::new();
+                SAID_DIRECT.call_once(|| {
+                    tracing::info!("buffer objects: direct BAR1 GPU_UPLOAD active (copy_queue bypassed)");
+                });
+                buffer
+            }
+            None => {
+                needs_zero_bytes = 0;
+                direct_ptr = std::ptr::null_mut();
+                let placed_buf = if size > 0 {
+                    crate::ownedslab::place(size).and_then(|(heap, offset, needs_zero, placed)| {
+                        let buffer = h
+                            .uav_buffer_from(&heap, offset, size)
+                            .filter(|buffer| crate::poolheap::hold(buffer, &heap, 0))?;
+                        crate::ownedslab::attach(&buffer, placed);
+                        if needs_zero {
+                            needs_zero_bytes = size;
+                        }
+                        Some(buffer)
+                    })
+                } else {
+                    None
+                };
+                match placed_buf {
+                    Some(buffer) => buffer,
+                    None => h.uav_buffer(crate::hostmem::Pool::Copies, size)?,
+                }
+            }
         };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
@@ -2403,6 +2459,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
+        shadow.bufobj_direct = direct_ptr;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         Some((shadow, needs_zero_bytes))
@@ -4187,6 +4244,10 @@ impl OwnedSend {
 
 /// Minimum buffer-object size worth diffing against a CPU mirror.
 const BUFOBJ_DIFF_MIN: u64 = 256;
+/// Minimum buffer-object size worth diffing on the direct BAR1 `GPU_UPLOAD`
+/// path: below this threshold, a direct AVX2 write into BAR1 takes ~1 us and
+/// avoids mirror RAM and diff overhead completely.
+const BUFOBJ_DIRECT_DIFF_MIN: u64 = 16 << 10;
 /// Maximum single buffer-object size mirrored for incremental diffing.
 const BUFOBJ_DIFF_MAX: u64 = 8 << 20;
 /// Global RAM budget across all live dynamic buffer-object CPU mirrors.
@@ -4195,6 +4256,206 @@ const BUFOBJ_MIRROR_BUDGET: u64 = 64 << 20;
 const BUFOBJ_DIFF_BLOCK: usize = 256;
 /// Maximum disjoint dirty spans before collapsing to one covering span.
 const BUFOBJ_MAX_SPANS: usize = 32;
+
+/// Number of brand-new direct BAR1 `bufobj` copies currently completing their
+/// initial `Upload::First` copy after being inserted into `BUFFERS`.
+static BUFOBJ_DIRECT_FIRST_INFLIGHT: AtomicU32 = AtomicU32::new(0);
+
+struct DirectFirstInflightGuard;
+impl Drop for DirectFirstInflightGuard {
+    fn drop(&mut self) {
+        BUFOBJ_DIRECT_FIRST_INFLIGHT.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Whether direct BAR1 `GPU_UPLOAD` buffer-object uploads are enabled
+/// (default on in non-diagnostics builds when `GPU_UPLOAD` is supported;
+/// opt-out via `LARP_BUFOBJ_DIRECT=0`).
+fn bufobj_direct_enabled() -> bool {
+    if cfg!(feature = "diagnostics") {
+        return false;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("LARP_BUFOBJ_DIRECT") {
+        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"),
+        Err(_) => true,
+    })
+}
+
+/// Flushes x86 write-combining (WC) store buffers so direct BAR1 writes to
+/// `GPU_UPLOAD` VRAM are globally visible to the GPU before submission.
+#[inline]
+fn wc_fence() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `sfence` is guaranteed on x86_64 (SSE2 baseline).
+    unsafe {
+        std::arch::x86_64::_mm_sfence();
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    std::sync::atomic::fence(Ordering::SeqCst);
+}
+
+/// Ensures any in-flight direct BAR1 `Upload::First` initial copies have
+/// finished and WC store buffers are flushed before a submission executes.
+pub(crate) fn sync_bufobj_direct() {
+    while BUFOBJ_DIRECT_FIRST_INFLIGHT.load(Ordering::Acquire) != 0 {
+        std::hint::spin_loop();
+    }
+    wc_fence();
+}
+
+/// Copies `len` bytes from plain host RAM `src` into write-combined BAR1 `dst`
+/// using the AVX2 128-byte aligned streaming copy when available.
+#[inline]
+unsafe fn write_bar1_bytes(dst: *mut u8, src: *const u8, len: usize) {
+    if len == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if !crate::safecopy::copy_known(src, dst, len) {
+            // SAFETY: caller guarantees valid non-overlapping `src` and `dst` of `len` bytes.
+            unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        // SAFETY: caller guarantees valid non-overlapping `src` and `dst` of `len` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+    }
+}
+
+/// Core direct BAR1 diff/write step: compares `title` against `mirror`, updates
+/// only modified 256-byte-coalesced spans in `mirror` and writes those exact
+/// bytes into `bar1_dst`, returning total bytes written to BAR1.
+///
+/// Updates `mirror` first and copies from `mirror` into `bar1_dst` so both stay
+/// byte-identical even if title memory is concurrently mutated elsewhere.
+fn apply_direct_bufobj_diff(
+    title: &[u8],
+    bar1_dst: *mut u8,
+    mirror: &mut Option<Vec<u8>>,
+    spans: &mut Vec<(usize, usize)>,
+) -> usize {
+    let len = title.len();
+    if let Some(prev) = mirror.as_deref_mut().filter(|p| p.len() == len) {
+        bufobj_dirty_spans(prev, title, spans);
+        if spans.is_empty() {
+            return 0;
+        }
+        let mut dirty_len = 0usize;
+        for &(a, b) in spans.iter() {
+            let n = b - a;
+            prev[a..b].copy_from_slice(&title[a..b]);
+            // SAFETY: `bar1_dst` maps at least `len` bytes and `a + n <= len`.
+            unsafe { write_bar1_bytes(bar1_dst.add(a), prev[a..b].as_ptr(), n) };
+            dirty_len += n;
+        }
+        dirty_len
+    } else {
+        // SAFETY: `bar1_dst` maps at least `len` bytes.
+        unsafe { write_bar1_bytes(bar1_dst, title.as_ptr(), len) };
+        if let Some(old) = mirror.take() {
+            release_bufobj_mirror_bytes(old.len() as u64);
+        }
+        if try_reserve_bufobj_mirror_bytes(len as u64) {
+            *mirror = Some(title.to_vec());
+        }
+        len
+    }
+}
+
+/// Performs the initial `Upload::First` copy of a direct BAR1 `bufobj` shadow
+/// (plus tail zeroing if placed in a reused slab range), serialized under the
+/// caller's `shadow.bufobj_mirror` lock.
+fn direct_bufobj_first(shadow: &Shadow, needs_zero_size: u64) {
+    let ptr = shadow.bufobj_direct;
+    debug_assert!(!ptr.is_null());
+    let len = shadow.len as usize;
+    // SAFETY: `bufobj_direct` is persistently mapped for at least `len.max(needs_zero_size)` bytes.
+    let into = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
+    if len > 0 && !crate::host::read_title(shadow.start as *const u8, into) {
+        // SAFETY: valid mapped BAR1 range of `len` bytes.
+        unsafe { std::ptr::write_bytes(ptr, 0, len) };
+    }
+    if needs_zero_size > shadow.len {
+        let tail = (needs_zero_size - shadow.len) as usize;
+        // SAFETY: `needs_zero_size` is the 64 KiB-aligned resource size of `bufobj_direct`.
+        unsafe { std::ptr::write_bytes(ptr.add(len), 0, tail) };
+    }
+    wc_fence();
+    if let Some(object) = &shadow.uploaded {
+        crate::bufobj::sent(object, crate::bufobj::Sent::First, into);
+    }
+}
+
+/// Writes updated title bytes of a direct BAR1 `GPU_UPLOAD` `bufobj` straight
+/// into VRAM without touching `OWNED_SENDS`, `Staging`, or the copy queue.
+fn owned_upload_bufobj_direct(shadow: &Shadow, object: &Arc<crate::bufobj::Object>) {
+    let ptr = shadow.bufobj_direct;
+    debug_assert!(!ptr.is_null());
+    let len = shadow.len as usize;
+    if len == 0 {
+        return;
+    }
+    let mut mirror = shadow.bufobj_mirror.lock().unwrap_or_else(|e| e.into_inner());
+    // Small or oversized/out-of-class buffers: write directly into BAR1 via
+    // AVX2 `read_title` with zero mirror RAM or diff overhead.
+    if !object.in_class() || shadow.len < BUFOBJ_DIRECT_DIFF_MIN || shadow.len > BUFOBJ_DIFF_MAX {
+        if let Some(old) = mirror.take() {
+            release_bufobj_mirror_bytes(old.len() as u64);
+        }
+        // SAFETY: `bufobj_direct` maps at least `len` bytes.
+        let into = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
+        if !crate::host::read_title(shadow.start as *const u8, into) {
+            // SAFETY: valid mapped BAR1 range of `len` bytes.
+            unsafe { std::ptr::write_bytes(ptr, 0, len) };
+        }
+        wc_fence();
+        crate::bufobj::sent(object, crate::bufobj::Sent::Close, into);
+        return;
+    }
+
+    thread_local! {
+        static DIRECT_SCRATCH: std::cell::RefCell<(Vec<u8>, Vec<(usize, usize)>)> =
+            const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+    }
+    DIRECT_SCRATCH.with(|cell| {
+        let (cur, spans) = &mut *cell.borrow_mut();
+        // Fast path: committed title heaps (WC/coherent) are plain RW memory
+        // that never unmaps for the run, so diff directly in-place without
+        // copying the entire buffer through `DIRECT_SCRATCH`.
+        if shadow.start != 0 && crate::regions::in_committed_heap(shadow.start as usize, len) {
+            // SAFETY: committed title heap is valid readable RAM for the process lifetime.
+            let title = unsafe { std::slice::from_raw_parts(shadow.start as *const u8, len) };
+            let dirty_len = apply_direct_bufobj_diff(title, ptr, &mut mirror, spans);
+            if dirty_len > 0 {
+                wc_fence();
+            }
+            crate::bufobj::sent_partial(object, &[], dirty_len as u64);
+            return;
+        }
+        if cur.len() < len {
+            cur.resize(len, 0);
+        }
+        let cur_slice = &mut cur[..len];
+        if !crate::host::read_title(shadow.start as *const u8, cur_slice) {
+            if let Some(old) = mirror.take() {
+                release_bufobj_mirror_bytes(old.len() as u64);
+            }
+            // SAFETY: valid mapped BAR1 range of `len` bytes.
+            unsafe { std::ptr::write_bytes(ptr, 0, len) };
+            wc_fence();
+            crate::bufobj::sent_partial(object, &[], len as u64);
+            return;
+        }
+        let dirty_len = apply_direct_bufobj_diff(cur_slice, ptr, &mut mirror, spans);
+        if dirty_len > 0 {
+            wc_fence();
+        }
+        crate::bufobj::sent_partial(object, &[], dirty_len as u64);
+    });
+}
 
 static BUFOBJ_MIRROR_BYTES: AtomicU64 = AtomicU64::new(0);
 
@@ -4335,6 +4596,10 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
     if matches!(why, Upload::Written)
         && let Some(object) = &shadow.uploaded
     {
+        if !shadow.bufobj_direct.is_null() {
+            owned_upload_bufobj_direct(shadow, object);
+            return;
+        }
         if object.in_class() && (BUFOBJ_DIFF_MIN..=BUFOBJ_DIFF_MAX).contains(&shadow.len) {
             owned_upload_bufobj_written(shadow, object);
             return;
@@ -5155,8 +5420,10 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             // (read here: a close may have said so since the plan) and a
             // buffer object: their bytes go up once, ahead of the next
             // submission, queued before another thread can find the copy
-            // ([`first_sends`]).
-            let first = copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken);
+            // ([`first_sends`]). Direct BAR1 buffer objects bypass `first_sends`
+            // and write straight to VRAM under their own `bufobj_mirror` lock.
+            let direct_first = copy.uploaded.is_some() && !copy.bufobj_direct.is_null();
+            let first = !direct_first && (copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken));
             let sends = if first && !no_memory {
                 match first_sends(copy.len, &mut upload) {
                     Ok(sends) => Some(sends),
@@ -5187,21 +5454,39 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             if old.is_some() {
                 crate::descriptor::stage::changed(key.0, entry.end);
             }
-            entry.shadow = Some(copy.clone());
-            if needs_zero_size > 0 {
-                if sends.is_some() {
-                    if copy.len < needs_zero_size {
-                        crate::ownedslab::queue_zero_range(
-                            &copy.buffer,
-                            copy.len,
-                            needs_zero_size - copy.len,
-                        );
-                    }
+            // Acquire the brand-new shadow's per-shadow lock and bump the
+            // in-flight counter BEFORE publishing `entry.shadow`, so any
+            // subsequent `Upload::Written` orders behind `Upload::First` and
+            // no concurrent submission can execute before the BAR1 copy lands.
+            {
+                let direct_guard = if direct_first {
+                    let lock = copy.bufobj_mirror.lock().unwrap_or_else(|e| e.into_inner());
+                    BUFOBJ_DIRECT_FIRST_INFLIGHT.fetch_add(1, Ordering::AcqRel);
+                    Some((lock, DirectFirstInflightGuard))
                 } else {
-                    crate::ownedslab::queue_zero_range(&copy.buffer, 0, needs_zero_size);
+                    None
+                };
+                entry.shadow = Some(copy.clone());
+                if needs_zero_size > 0 && !direct_first {
+                    if sends.is_some() {
+                        if copy.len < needs_zero_size {
+                            crate::ownedslab::queue_zero_range(
+                                &copy.buffer,
+                                copy.len,
+                                needs_zero_size - copy.len,
+                            );
+                        }
+                    } else {
+                        crate::ownedslab::queue_zero_range(&copy.buffer, 0, needs_zero_size);
+                    }
+                }
+                drop(map);
+                if let Some((lock, inflight)) = direct_guard {
+                    direct_bufobj_first(&copy, needs_zero_size);
+                    drop(inflight);
+                    drop(lock);
                 }
             }
-            drop(map);
             match sends {
                 Some((sends, piece)) => owned_upload_held(sends, piece, &copy, Upload::First),
                 None if first => no_upload(&copy),
@@ -6067,5 +6352,37 @@ mod bufobj_diff_tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn direct_bufobj_diff_writes_only_dirty_spans_and_stays_exact() {
+        let len: usize = 32 * 1024;
+        let mut title: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(31) ^ (i >> 3)) as u8).collect();
+        let mut bar1 = vec![0xAAu8; len];
+        let mut mirror: Option<Vec<u8>> = None;
+        let mut spans = Vec::new();
+
+        // First write populates BAR1 and caches CPU mirror.
+        let n0 = super::apply_direct_bufobj_diff(&title, bar1.as_mut_ptr(), &mut mirror, &mut spans);
+        assert_eq!(n0, len);
+        assert_eq!(bar1, title);
+        assert!(mirror.is_some());
+
+        // Identical write transfers 0 bytes.
+        let n1 = super::apply_direct_bufobj_diff(&title, bar1.as_mut_ptr(), &mut mirror, &mut spans);
+        assert_eq!(n1, 0);
+        assert_eq!(bar1, title);
+
+        // Two isolated modifications write only their two 256-byte blocks.
+        title[1024] ^= 0xFF;
+        title[20 * 1024 + 7] ^= 0x5A;
+        let n2 = super::apply_direct_bufobj_diff(&title, bar1.as_mut_ptr(), &mut mirror, &mut spans);
+        assert_eq!(n2, 2 * BUFOBJ_DIFF_BLOCK);
+        assert_eq!(bar1, title);
+
+        // Clean up global mirror budget counter reserved by this test.
+        if let Some(m) = mirror.take() {
+            super::release_bufobj_mirror_bytes(m.len() as u64);
+        }
     }
 }
