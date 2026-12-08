@@ -177,12 +177,7 @@ mod tests {
     }
 
     #[test]
-<<<<<<< HEAD
     fn defer_record_modes_and_off_by_default() {
-=======
-    fn record_priority_is_opt_in() {
-        use super::record_priority_mode;
->>>>>>> cd5b1a4 (perf(gpu/list): opt-in HIGHEST priority for the title's recording threads)
         for (v, mode) in [
             (None, 0),
             (Some(""), 0),
@@ -190,23 +185,32 @@ mod tests {
             (Some("off"), 0),
             (Some("yes"), 0),
             (Some("1"), 1),
-<<<<<<< HEAD
             (Some("on"), 1),
             (Some("2"), 2),
             (Some(" Lazy "), 2),
             (Some("3"), 3),
-            (Some("WORKER
-"), 3),
+            (Some("WORKER\n"), 3),
         ] {
             assert_eq!(defer_mode_of(v), mode, "{v:?}");
-=======
+        }
+    }
+
+    #[test]
+    fn record_priority_is_opt_in() {
+        use super::record_priority_mode;
+        for (v, mode) in [
+            (None, 0),
+            (Some(""), 0),
+            (Some("0"), 0),
+            (Some("off"), 0),
+            (Some("yes"), 0),
+            (Some("1"), 1),
             (Some(" on "), 1),
             (Some("ON"), 1),
             (Some("ab"), 2),
             (Some("AB\r\n"), 2),
         ] {
             assert_eq!(record_priority_mode(v), mode, "{v:?}");
->>>>>>> cd5b1a4 (perf(gpu/list): opt-in HIGHEST priority for the title's recording threads)
         }
     }
 }

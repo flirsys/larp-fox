@@ -359,8 +359,15 @@ mod workers {
     use std::sync::atomic::Ordering::{AcqRel, Release};
     use std::sync::{Condvar, Mutex, OnceLock};
 
+    struct PoolState {
+        lists: VecDeque<usize>,
+        /// Workers currently blocked in `wake.wait`: `schedule` only issues a
+        /// `Condvar::notify_one` when at least one worker is actually asleep.
+        idle: usize,
+    }
+
     struct Pool {
-        lists: Mutex<VecDeque<usize>>,
+        state: Mutex<PoolState>,
         wake: Condvar,
     }
 
@@ -378,7 +385,10 @@ mod workers {
                     .name(format!("larp: list worker {i}"))
                     .spawn(run);
             }
-            Pool { lists: Mutex::new(VecDeque::new()), wake: Condvar::new() }
+            Pool {
+                state: Mutex::new(PoolState { lists: VecDeque::new(), idle: 0 }),
+                wake: Condvar::new(),
+            }
         })
     }
 
@@ -393,30 +403,51 @@ mod workers {
         // The worker's reference: the list lives until its queue has run.
         crate::object::add_ref(this);
         let pool = pool();
-        pool.lists.lock().unwrap_or_else(|e| e.into_inner()).push_back(this as usize);
-        pool.wake.notify_one();
+        let wake = {
+            let mut state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.lists.push_back(this as usize);
+            state.idle > 0
+        };
+        if wake {
+            pool.wake.notify_one();
+        }
     }
 
     fn run() {
         larp_tracy::title_thread_name("larp: list worker");
+        #[cfg(windows)]
+        // SAFETY: pseudo-handle for current worker thread; keep deferred recording ahead of background I/O.
+        unsafe {
+            windows_sys::Win32::System::Threading::SetThreadPriority(
+                windows_sys::Win32::System::Threading::GetCurrentThread(),
+                windows_sys::Win32::System::Threading::THREAD_PRIORITY_ABOVE_NORMAL,
+            );
+        }
         let pool = pool();
+        let timed = crate::cardzones::times();
         loop {
             let this = {
-                let mut lists = pool.lists.lock().unwrap_or_else(|e| e.into_inner());
+                let mut state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
-                    if let Some(l) = lists.pop_front() {
+                    if let Some(l) = state.lists.pop_front() {
                         break l;
                     }
-                    lists = pool.wake.wait(lists).unwrap_or_else(|e| e.into_inner());
+                    state.idle += 1;
+                    state = pool.wake.wait(state).unwrap_or_else(|e| e.into_inner());
+                    state.idle -= 1;
                 }
             } as This;
             // SAFETY: the reference taken at `schedule` keeps it.
             let list = unsafe { &*this.cast::<List>() };
             // Cleared first: a command queued from here on asks again.
             list.scheduled.store(false, Release);
-            let started = std::time::Instant::now();
-            super::run_queue(this, false);
-            super::stats::worker_ran(started.elapsed());
+            if timed {
+                let started = std::time::Instant::now();
+                super::run_queue(this, false);
+                super::stats::worker_ran(started.elapsed());
+            } else {
+                super::run_queue(this, false);
+            }
             crate::object::release_boxed::<List>(this);
         }
     }
@@ -430,7 +461,7 @@ pub(crate) fn drain(this: This) {
     if this.is_null() || !crate::perf_flags::defer_record() {
         return;
     }
-    if crate::perf_flags::defer_worker() {
+    if crate::perf_flags::defer_worker() && crate::cardzones::times() {
         let started = std::time::Instant::now();
         if let Some((blocked, ran)) = run_queue(this, true) {
             syncs::note(std::panic::Location::caller(), blocked, ran, started.elapsed());
