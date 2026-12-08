@@ -89,7 +89,7 @@
 //! loudly ([`breach`]).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::{self, Relaxed}};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{self, Relaxed}};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -931,9 +931,11 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         // SAFETY: the caller's map, with the title's lock held.
         unsafe { alloc_map_locked(&t, st, map) }
     };
+    drop(t);
     if !ok {
-        drop(t);
         backoff_refusal();
+    } else {
+        reset_refusal_spin();
     }
     ok
 }
@@ -1017,9 +1019,6 @@ unsafe fn alloc_map_locked(t: &Locked, st: &mut State, map: *mut u8) -> bool {
     // SAFETY: as above; the title's map takes its first chunk's address as
     // its base (whatever +24 holds when the map is empty).
     unsafe { map.add(8).cast::<u64>().write_unaligned(map.add(24).cast::<u64>().read_unaligned()) };
-    drop(g);
-    drop(t);
-    reset_refusal_spin();
     true
 }
 
