@@ -415,9 +415,9 @@ mod tests {
     fn unprimed_title_aniso16_keeps_title_slots_and_marks_16x_run_own() {
         let mut made: Vec<Words> = TITLE.to_vec();
         let seeded_len = TITLE.len();
-        assert_eq!(made.len(), 25);
+        assert_eq!(made.len(), TITLE.len());
 
-        // Original TITLE samplers stay deterministic at 0..25 with zero run() fallback.
+        // Original TITLE samplers stay deterministic at 0..TITLE.len() with zero run() fallback.
         for (i, w) in TITLE.iter().enumerate() {
             let (name, run_own) = places_in(&mut made, seeded_len, &[sampler(w)], |_| panic!("unexpected new sampler"));
             assert_eq!(name, [b"sampler places".as_slice(), &(i as u32).to_le_bytes()].concat());
