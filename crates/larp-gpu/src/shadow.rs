@@ -2307,7 +2307,7 @@ impl Shadow {
             crate::ownedslab::place(size).and_then(|(heap, offset, needs_zero, placed)| {
                 let buffer = host()?
                     .uav_buffer_from(&heap, offset, size)
-                    .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
+                    .filter(|buffer| crate::poolheap::hold(buffer, &heap, 0))?;
                 crate::ownedslab::attach(&buffer, placed);
                 if needs_zero {
                     needs_zero_bytes = size;

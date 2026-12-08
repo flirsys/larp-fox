@@ -1992,7 +1992,17 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         crate::cardzones::own(list, CARD_UPSCALING);
         let (result, reset) = with_reactive_transition(
             bias_move,
-            |before, after| crate::barriers::title_transition(list, reactive as usize, u32::MAX, before, after),
+            |before, after| {
+                crate::barriers::title_transitions(
+                    list,
+                    &[crate::barriers::Transition {
+                        resource: reactive as usize,
+                        subresource: u32::MAX,
+                        before,
+                        after,
+                    }],
+                )
+            },
             || {
                 let bias_mask = if reactive_on { input(list, reactive) } else { None };
                 let _held = lock();
