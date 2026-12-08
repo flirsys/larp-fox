@@ -292,10 +292,6 @@ struct State {
     /// A buffer object's piece.
     by_object: crate::host::FastMap<usize, u64>,
     resting: VecDeque<(u64, Rest)>,
-    /// Copies waiting for the next submission, and their bytes.
-    copies: Vec<crate::host::CopyUp>,
-    bytes: u64,
-    staging: crate::staging::Staging,
     next_id: u64,
     large_made: u64,
     own_made: u64,
@@ -310,22 +306,36 @@ impl Default for State {
             by_system: Default::default(),
             by_object: Default::default(),
             resting: VecDeque::new(),
-            copies: Vec::new(),
-            bytes: 0,
-            staging: crate::staging::Staging::new("the pieces' upload memory", |_, _| {}),
             next_id: 0,
             large_made: 0,
             own_made: 0,
         }
     }
 }
-// SAFETY: D3D12 objects are free-threaded; the staging arenas' mappings are
-// written only by the thread that cut its range.
+// SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for State {}
 
+/// Copies waiting for the next submission and their staging pool, kept under
+/// a dedicated lock apart from [`STATE`] so the submit thread's [`take`] never
+/// blocks behind background loader threads in [`make`]/[`released`]/[`ended`].
+struct UploadQueue {
+    copies: Vec<crate::host::CopyUp>,
+    bytes: u64,
+    staging: crate::staging::Staging,
+}
+
+// SAFETY: D3D12 objects are free-threaded; staging arena mappings are written
+// only by the thread that cut its range.
+unsafe impl Send for UploadQueue {}
+
 static STATE: Mutex<Option<State>> = Mutex::new(None);
-/// Lock-free mirrors of `State::copies` non-empty and the earliest
-/// `State::resting` submission number so [`take`] skips `STATE` when idle.
+static UPLOAD_QUEUE: Mutex<UploadQueue> = Mutex::new(UploadQueue {
+    copies: Vec::new(),
+    bytes: 0,
+    staging: crate::staging::Staging::new("the pieces' upload memory", |_, _| {}),
+});
+/// Lock-free mirrors of `UploadQueue::copies` non-empty and the earliest
+/// `State::resting` submission number so [`take`] skips locks when idle.
 static HAS_COPIES: AtomicBool = AtomicBool::new(false);
 static NEXT_REST: AtomicU64 = AtomicU64::new(u64::MAX);
 /// Signalled when a submission took what waited.
@@ -333,6 +343,10 @@ static DRAINED: Condvar = Condvar::new();
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn upload_queue() -> std::sync::MutexGuard<'static, UploadQueue> {
+    UPLOAD_QUEUE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Lock-free counting filter mirroring the keys currently in `State::by_object`.
@@ -725,18 +739,17 @@ impl State {
 type Cut = (ID3D12Resource, u64, *mut u8, Option<usize>);
 
 /// `len` bytes of upload memory via `crate::staging::Staging`: the buffer,
-/// offset, CPU mapping, and staging arena index. `STATE` protects the table
-/// only: memory is made with `STATE` let go so submissions are not stalled.
+/// offset, CPU mapping, and staging arena index. `UPLOAD_QUEUE` protects the
+/// staging pool only: memory is made unlocked so submissions are not stalled.
 fn upload(len: u64) -> Option<Cut> {
     let mut made: Option<crate::staging::Made> = None;
     loop {
         let want = {
-            let mut g = state();
-            let s = g.get_or_insert_with(State::default);
-            match s.staging.cut_from(len, &mut made) {
+            let mut uq = upload_queue();
+            match uq.staging.cut_from(len, &mut made) {
                 Ok(piece) => {
                     let cut = (piece.buffer, piece.offset, piece.data, piece.arena);
-                    drop(g);
+                    drop(uq);
                     drop(made);
                     return Some(cut);
                 }
@@ -748,10 +761,10 @@ fn upload(len: u64) -> Option<Cut> {
     }
 }
 
-/// Releases idle upload arenas from `STATE`'s staging pool outside the lock.
+/// Releases idle upload arenas from `UPLOAD_QUEUE`'s staging pool outside the lock.
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
-    let released = match STATE.try_lock() {
-        Ok(mut g) => g.as_mut().map(|s| s.staging.trim(finished, now)).unwrap_or_default(),
+    let released = match UPLOAD_QUEUE.try_lock() {
+        Ok(mut uq) => uq.staging.trim(finished, now),
         Err(_) => return,
     };
     if !released.is_empty() {
@@ -966,16 +979,20 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     if !crate::host::read_title(system as *const u8, into) {
         add(UNREADABLE, 1);
     }
-    let mut g = state();
-    let s = g.get_or_insert_with(State::default);
-    let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
-    else {
-        s.staging.taken(arena, 0);
-        s.bytes = s.bytes.saturating_sub(len as u64);
+    let target = {
+        let g = state();
+        g.as_ref().and_then(|s| {
+            let p = s.pieces.get(&address).filter(|p| p.id == id)?;
+            Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset))
+        })
+    };
+    let mut uq = upload_queue();
+    let Some((to, offset_in)) = target else {
+        uq.staging.taken(arena, 0);
+        uq.bytes = uq.bytes.saturating_sub(len as u64);
         return;
     };
-    let (to, offset_in) = to;
-    s.copies.push(crate::host::CopyUp {
+    uq.copies.push(crate::host::CopyUp {
         class: crate::host::CopyClass::Pieces,
         to,
         from: buffer,
@@ -990,51 +1007,57 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
 /// Waits, if upload bytes over the bound wait for a submission, until one
 /// took them (at most a second, counted); then counts `len` with them.
 fn wait_for_room(len: u64) {
-    let mut g = state();
-    let busy = |g: &Option<State>| g.as_ref().is_some_and(|s| s.bytes > 0 && s.bytes + len > MOST);
-    if busy(&g) {
+    let mut uq = upload_queue();
+    let busy = |uq: &UploadQueue| uq.bytes > 0 && uq.bytes + len > MOST;
+    if busy(&uq) {
         add(WAITS, 1);
         let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        while busy(&g) {
+        while busy(&uq) {
             let left = until.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
                 add(WAIT_TIMEOUTS, 1);
                 break;
             }
-            g = DRAINED.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
+            uq = DRAINED.wait_timeout(uq, left).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
-    g.get_or_insert_with(State::default).bytes += len;
+    uq.bytes += len;
 }
 
 fn release_room(len: u64) {
-    if let Some(s) = state().as_mut() {
-        s.bytes = s.bytes.saturating_sub(len);
-    }
+    let mut uq = upload_queue();
+    uq.bytes = uq.bytes.saturating_sub(len);
 }
 
 /// The copies waiting for the submission about to start (`Host::pieces_send`,
 /// ahead of its lists), marked taken by submission `number`.
 pub(crate) fn take(number: u64) -> Vec<crate::host::CopyUp> {
-    if !HAS_COPIES.load(Ordering::Acquire)
-        && NEXT_REST.load(Ordering::Acquire) > crate::host::submissions().1
+    // Settle resting pieces opportunistically without ever stalling the submit
+    // thread behind loader threads holding `STATE`.
+    if NEXT_REST.load(Ordering::Acquire) <= crate::host::submissions().1
+        && let Ok(mut g) = STATE.try_lock()
+        && let Some(s) = g.as_mut()
     {
+        let settled_drop = s.settle();
+        drop(g);
+        if !settled_drop.is_empty() {
+            crate::host::reap_now(0, settled_drop);
+        }
+    }
+    if !HAS_COPIES.load(Ordering::Acquire) {
         return Vec::new();
     }
-    let mut g = state();
-    let Some(s) = g.as_mut() else { return Vec::new() };
-    let settled_drop = s.settle();
-    let copies = std::mem::take(&mut s.copies);
-    for c in &copies {
-        s.staging.taken(c.arena, number);
-    }
-    HAS_COPIES.store(false, Ordering::Release);
-    let had = s.bytes;
-    s.bytes = 0;
-    drop(g);
-    if !settled_drop.is_empty() {
-        crate::host::reap_now(0, settled_drop);
-    }
+    let (copies, had) = {
+        let mut uq = upload_queue();
+        let copies = std::mem::take(&mut uq.copies);
+        for c in &copies {
+            uq.staging.taken(c.arena, number);
+        }
+        HAS_COPIES.store(false, Ordering::Release);
+        let had = uq.bytes;
+        uq.bytes = 0;
+        (copies, had)
+    };
     if had != 0 {
         DRAINED.notify_all();
     }
@@ -1578,16 +1601,16 @@ pub(crate) fn report(frames: f64) {
     let c: [u64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed));
     let per = |i: usize| c[i] as f64 / frames;
     let mb = |i: usize| c[i] as f64 / 1e6 / frames;
-    let (live, live_bytes, large, own, resting, waiting) = state().as_ref().map_or((0, 0, 0, 0, 0, 0), |s| {
+    let (live, live_bytes, large, own, resting) = state().as_ref().map_or((0, 0, 0, 0, 0), |s| {
         (
             s.pieces.len(),
             s.pieces.values().map(|p| p.len).sum::<u64>(),
             s.buffers.values().filter(|b| b.free.is_some()).count(),
             s.buffers.values().filter(|b| b.free.is_none()).count(),
             s.resting.len(),
-            s.bytes,
         )
     });
+    let waiting = upload_queue().bytes;
     tracing::debug!(
         "  pieces per frame: made {:.2} placed, {:.2} vertex copies, {:.2} other ({:.2} MB, {:.2} ms on the making \
          threads); vertex copies' fills {:.2} ({:.3} MB), fills with no piece {:.2}; copies sent up {:.2} ({:.2} MB); \
@@ -2012,5 +2035,12 @@ mod tests {
         assert_eq!(take_units(&mut free, &mut max_free, 1024), Some(0));
         assert!(free.is_empty());
         assert_eq!(max_free, 0);
+    }
+
+    #[test]
+    fn take_never_blocks_while_state_lock_is_held() {
+        let _hold_state = state();
+        let got = take(1);
+        assert!(got.is_empty());
     }
 }

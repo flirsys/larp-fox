@@ -224,6 +224,13 @@ pub(crate) fn mapped(
 /// layouts are those the runs leave it in. The textures it takes to the
 /// copy layout and back go into `moved` (by host copy), for the order
 /// between the host queues.
+/// Sub-stage microseconds inside [`behind`]: `[written, copies, record]`.
+static BACK_SUB_US: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+pub(crate) fn take_sub_us() -> [u64; 3] {
+    [0, 1, 2].map(|i| BACK_SUB_US[i].swap(0, Relaxed))
+}
+
 pub(crate) fn behind(
     host: &Host,
     runs: &[&HostList],
@@ -231,10 +238,15 @@ pub(crate) fn behind(
     moved: &mut Vec<usize>,
 ) -> Option<ID3D12CommandList> {
     let last = runs.last()?;
+    let t0 = std::time::Instant::now();
     // The textures read through a buffer that the runs' lists wrote.
     let kept = buffers::written(runs);
+    let t1 = std::time::Instant::now();
+    BACK_SUB_US[0].fetch_add((t1 - t0).as_micros() as u64, Relaxed);
     // The readback objects the runs' lists wrote, and the check's compares.
     let buffer_copies = readbacks::copies(host, runs, number);
+    let t2 = std::time::Instant::now();
+    BACK_SUB_US[1].fetch_add((t2 - t1).as_micros() as u64, Relaxed);
     if kept.is_empty() && buffer_copies.is_empty() {
         return None;
     }
@@ -263,6 +275,7 @@ pub(crate) fn behind(
         crate::barriers::record_textures(list, &from);
         readbacks::record(list, &buffer_copies);
     });
+    BACK_SUB_US[2].fetch_add(t2.elapsed().as_micros() as u64, Relaxed);
     let Some(list) = list else {
         buffers::not_recorded(&kept);
         readbacks::not_recorded(&buffer_copies);
