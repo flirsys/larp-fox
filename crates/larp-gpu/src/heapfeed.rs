@@ -51,8 +51,8 @@
 //! flight landed or by which flip, and whether it carried the bytes the
 //! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -333,6 +333,115 @@ pub(crate) fn give_back(queue: Vec<Queued>) {
 }
 
 static FEED: Mutex<Feed> = Mutex::new(Feed::new());
+
+/// Persistent BAR1 write-combined VRAM mapping of the fed graphics heap when
+/// backed by `D3D12_HEAP_TYPE_GPU_UPLOAD` (0 when using the `DEFAULT` + copy
+/// queue fallback).
+static DIRECT_PTR: AtomicUsize = AtomicUsize::new(0);
+/// Number of threads currently writing directly into [`DIRECT_PTR`].
+static DIRECT_WRITING: AtomicUsize = AtomicUsize::new(0);
+/// Copy of `cards_own` behind an `RwLock` so concurrent direct writers never
+/// contend on a mutex and `cards_own()` swaps wait for all active writers.
+static DIRECT_CARDS_OWN: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+/// 64 KiB striped locks serializing overlapping direct BAR1 writes while
+/// allowing disjoint heap regions (materials, transient, record pool) to write
+/// in full parallel across worker threads.
+const DIRECT_STRIPE_SHIFT: usize = 16;
+const DIRECT_STRIPE_COUNT: usize = 64;
+static DIRECT_STRIPES: [Mutex<()>; DIRECT_STRIPE_COUNT] = [const { Mutex::new(()) }; DIRECT_STRIPE_COUNT];
+
+/// Whether direct BAR1 writes into a `GPU_UPLOAD` fed heap are enabled
+/// (default on; opt out with `LARP_HEAP_DIRECT=0`, automatically off under
+/// `LARP_HEAP_CHECK=1` diagnostics builds).
+pub(crate) fn direct_enabled() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if check_on() {
+        return false;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_HEAP_DIRECT").ok().as_deref().map(str::trim),
+            Some("0" | "false" | "off" | "FALSE" | "OFF")
+        )
+    })
+}
+
+/// Flushes this core's x86-64 write-combining (WC) store buffers out to PCIe
+/// BAR1 VRAM so subsequent GPU submissions observe every byte written here.
+#[inline]
+fn wc_fence() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SSE2 `sfence` is guaranteed on x86_64.
+    unsafe {
+        std::arch::x86_64::_mm_sfence();
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    std::sync::atomic::fence(Ordering::SeqCst);
+}
+
+struct DirectGuard;
+impl Drop for DirectGuard {
+    fn drop(&mut self) {
+        wc_fence();
+        DIRECT_WRITING.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Copies `len` bytes from `src` into BAR1 `dst` at heap offset `heap_off`,
+/// holding only the 64 KiB stripe lock(s) touched by `[heap_off, heap_off+len)`
+/// in ascending order (deadlock-free, linearizable for overlapping writes,
+/// parallel across disjoint heap regions).
+fn direct_copy_striped(src: usize, dst: *mut u8, len: usize, heap_off: usize) {
+    if len == 0 {
+        return;
+    }
+    let s0 = heap_off >> DIRECT_STRIPE_SHIFT;
+    let s1 = (heap_off + len - 1) >> DIRECT_STRIPE_SHIFT;
+    if s0 == s1 {
+        let _g = DIRECT_STRIPES[s0 & (DIRECT_STRIPE_COUNT - 1)]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        take(src, dst, len);
+        return;
+    }
+    let span = s1 - s0 + 1;
+    let mut guards = Vec::with_capacity(span.min(DIRECT_STRIPE_COUNT));
+    if span >= DIRECT_STRIPE_COUNT {
+        for stripe in &DIRECT_STRIPES {
+            guards.push(stripe.lock().unwrap_or_else(|e| e.into_inner()));
+        }
+    } else {
+        let mut indices = [0usize; DIRECT_STRIPE_COUNT];
+        for (k, slot) in indices.iter_mut().enumerate().take(span) {
+            *slot = (s0 + k) & (DIRECT_STRIPE_COUNT - 1);
+        }
+        indices[..span].sort_unstable();
+        for &idx in &indices[..span] {
+            guards.push(DIRECT_STRIPES[idx].lock().unwrap_or_else(|e| e.into_inner()));
+        }
+    }
+    take(src, dst, len);
+    drop(guards);
+}
+
+/// Waits for any in-flight direct BAR1 writes to finish and flush their WC
+/// store buffers before a host submission executes GPU lists.
+pub(crate) fn sync_direct() {
+    if DIRECT_PTR.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut turns = 0u32;
+    while DIRECT_WRITING.load(Ordering::Acquire) != 0 {
+        turns += 1;
+        match turns {
+            0..=256 => std::hint::spin_loop(),
+            257..=512 => std::thread::yield_now(),
+            _ => std::thread::sleep(std::time::Duration::from_micros(50)),
+        }
+    }
+    wc_fence();
+}
 
 /// The transient pool's title range `[from, to)` ([`transient_pool`]).
 static TRANSIENT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -1003,6 +1112,28 @@ fn no_upload_memory() {
 pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
     let (start, len) = shadow.span();
     let (start, end) = (start as usize, (start + len) as usize);
+    let direct = shadow.fed_direct();
+    if !direct.is_null() {
+        let mut feed = feed();
+        if feed.heap.is_some() {
+            return false;
+        }
+        // Populate the entire GPU_UPLOAD heap directly over BAR1 before
+        // publishing `RANGE[1]` so any later announcement writes on top.
+        take(start, direct, end - start);
+        wc_fence();
+        feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+        let _ = FED.set(shadow.clone());
+        DIRECT_PTR.store(direct as usize, Ordering::Release);
+        RANGE[0].store(start as u64, Ordering::Release);
+        RANGE[1].store(end as u64, Ordering::Release);
+        drop(feed);
+        tracing::info!(
+            "the title's graphics heap {start:#x}+{len:#x}: one GPU_UPLOAD buffer in the card's memory, written directly \
+             over BAR1 at the title's announcements (zero copy-queue overhead)"
+        );
+        return true;
+    }
     let mut made: Option<Made> = None;
     loop {
         let mut feed = feed();
@@ -1221,10 +1352,39 @@ pub fn written(address: usize, len: usize, event: Event) {
         return;
     }
     let end = address.saturating_add(len);
-    // Outside the heap, once its range is known: no lock.
-    let (start, stop) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
+    // Load `RANGE[1]` first with `Acquire` so `RANGE[0]` and `DIRECT_PTR`
+    // published before it in `fill()` are visible without any lock.
+    let stop = RANGE[1].load(Ordering::Acquire) as usize;
+    let start = RANGE[0].load(Ordering::Acquire) as usize;
     if stop != 0 && (address >= stop || end <= start) {
         return;
+    }
+    if stop != 0 {
+        let direct = DIRECT_PTR.load(Ordering::Acquire) as *mut u8;
+        if !direct.is_null() {
+            DIRECT_WRITING.fetch_add(1, Ordering::Acquire);
+            let _guard = DirectGuard;
+            let own = DIRECT_CARDS_OWN.read().unwrap_or_else(|e| e.into_inner());
+            let (from, to) = (address.max(start), end.min(stop));
+            if from < to {
+                let mut kept = 0usize;
+                for (a, b) in outside(from, to, &own) {
+                    let off = a - start;
+                    // SAFETY: `off + (b - a) <= stop - start` lies inside the
+                    // persistently mapped `GPU_UPLOAD` fed heap buffer.
+                    direct_copy_striped(a, unsafe { direct.add(off) }, b - a, off);
+                    kept += b - a;
+                    count(2 * event as usize, 1);
+                    count(2 * event as usize + 1, (b - a) as u64);
+                }
+                let passed = to - from;
+                if kept < passed {
+                    count(REFUSED, 1);
+                    count(REFUSED + 1, (passed - kept) as u64);
+                }
+            }
+            return;
+        }
     }
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
@@ -1333,6 +1493,7 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             _ => joined.push((a, b)),
         }
     }
+    *DIRECT_CARDS_OWN.write().unwrap_or_else(|e| e.into_inner()) = joined.clone();
     feed().cards_own = joined;
 }
 
@@ -2807,5 +2968,55 @@ mod tests {
             .map(|(a, b)| (a as u64, 0x800 + a as u64 - 0x140, (b - a) as u64))
             .collect();
         assert_eq!(parts, vec![(0x140, 0x800, 0x10), (0x160, 0x820, 0x20)]);
+    }
+
+    #[test]
+    fn direct_bar1_striped_writes_respect_cards_own_and_overlap_order() {
+        use std::sync::atomic::AtomicU8;
+        const SIZE: usize = 256 << 10; // spans 4 stripes of 64 KiB
+        let title: Vec<AtomicU8> = (0..SIZE).map(|_| AtomicU8::new(0)).collect();
+        let mut card = vec![0xEEu8; SIZE];
+        let start = title.as_ptr() as usize;
+        let dst_base = card.as_mut_ptr() as usize;
+        let own = [(start + 65500, start + 65600)]; // crosses stripe 0/1 boundary
+
+        std::thread::scope(|s| {
+            for t in 0..8usize {
+                let title = &title;
+                let own = &own;
+                s.spawn(move || {
+                    for round in 1u8..=40 {
+                        // Mix single-stripe and cross-stripe ranges.
+                        let off = if (round as usize + t) % 3 == 0 {
+                            65000 + t * 128
+                        } else {
+                            (t * 16384 + (round as usize) * 64) % (SIZE - 1024)
+                        };
+                        let len = 512;
+                        for b in &title[off..off + len] {
+                            b.fetch_max(round, Ordering::SeqCst);
+                        }
+                        for (a, b) in outside(start + off, start + off + len, own) {
+                            let h = a - start;
+                            // SAFETY: `dst_base` points to `card` of `SIZE` bytes; striped locks serialize overlaps.
+                            direct_copy_striped(a, unsafe { (dst_base as *mut u8).add(h) }, b - a, h);
+                        }
+                    }
+                });
+            }
+        });
+        wc_fence();
+        // `cards_own` bytes must remain untouched (0xEE).
+        assert!(card[65500..65600].iter().all(|&b| b == 0xEE));
+        // Every non-cards_own byte written must match final title memory (no stale overwrites).
+        for i in 0..SIZE {
+            if (65500..65600).contains(&i) {
+                continue;
+            }
+            let expected = title[i].load(Ordering::SeqCst);
+            if expected != 0 {
+                assert_eq!(card[i], expected, "mismatch at offset {i}");
+            }
+        }
     }
 }

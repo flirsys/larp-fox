@@ -120,6 +120,11 @@ pub(crate) struct Shadow {
     /// up to it at its making and at each range the title announces
     /// written; what shaders write stays in it.
     fed: bool,
+    /// When the fed heap is backed by a CPU-visible `GPU_UPLOAD` (ReBAR) heap,
+    /// its persistent write-combined VRAM mapping for direct BAR1 writes from
+    /// `crate::heapfeed` (bypassing `Staging` and the copy queue); null on
+    /// `DEFAULT` heap fallback.
+    fed_direct: *mut u8,
     /// Of the fed heap: the host heap `buffer` is placed over, for buffers
     /// of the same bytes on another element grid ([`Shadow::on_element`]).
     lines: Option<Lines>,
@@ -2123,6 +2128,7 @@ impl Shadow {
             taken: false,
             pieces: false,
             fed: false,
+            fed_direct: std::ptr::null_mut(),
             lines: None,
             uploaded: None,
             bufobj_mirror: Mutex::new(None),
@@ -2240,7 +2246,15 @@ impl Shadow {
     /// the copies of memory the GPU owns.
     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+        let h = host()?;
+        let (buffer, heap, fed_direct) = if crate::heapfeed::direct_enabled()
+            && let Some((b, hp, ptr)) = h.uav_buffer_in_gpu_upload_heap(crate::hostmem::Pool::FedHeap, size, LEAD)
+        {
+            (b, hp, ptr)
+        } else {
+            let (b, hp) = h.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+            (b, hp, std::ptr::null_mut())
+        };
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2248,8 +2262,15 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.fed = true;
+        shadow.fed_direct = fed_direct;
         shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()) });
         Some(shadow)
+    }
+
+    /// Persistent write-combined BAR1 pointer for the fed graphics heap when
+    /// backed by `D3D12_HEAP_TYPE_GPU_UPLOAD`, or null on `DEFAULT` heap.
+    pub(crate) fn fed_direct(&self) -> *mut u8 {
+        self.fed_direct
     }
 
     /// Whether the copy's bytes can be had in a buffer on another element

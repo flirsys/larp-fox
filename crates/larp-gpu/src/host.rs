@@ -2281,8 +2281,9 @@ static SMALL_SUB_US: [std::sync::atomic::AtomicU64; 5] =
 /// and copy counts `[in_copies, out_copies, lists]`.
 static COPY_SUB_US: [std::sync::atomic::AtomicU64; 5] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 5];
-static COPY_STAT: [std::sync::atomic::AtomicU64; 3] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// `[in_copies, out_copies, lists, out_heap, out_obj, out_taken, out_pieces]`.
+static COPY_STAT: [std::sync::atomic::AtomicU64; 7] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 7];
 
 /// After submissions: shader-written ranges compared and copied back into
 /// title memory (microseconds, bytes that differed), since the last
@@ -9074,6 +9075,9 @@ impl Host {
     fn small_and_heap_send(&self, number: u64, coalesce: Option<&mut PreludeSends>) {
         let _zone = larp_tracy::zone!("small_and_heap_send");
         let t0 = std::time::Instant::now();
+        // Ensure any concurrent direct BAR1 writes to the GPU_UPLOAD fed heap
+        // have completed and flushed their WC store buffers before submission.
+        crate::heapfeed::sync_direct();
         let zeros = crate::ownedslab::take_zeros();
         let pieces = crate::pieces::take(number);
         let owned_all = if crate::shadow::owned_sends_waiting() {
@@ -9561,6 +9565,12 @@ impl Host {
                         COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
                     }
                 }
+                for cls in 0..COPY_CLASSES {
+                    let c = local[2 * cls];
+                    if c != 0 {
+                        COPY_STAT[3 + cls].fetch_add(c, Ordering::Relaxed);
+                    }
+                }
                 COPY_STAT[1].fetch_add(out_copies, Ordering::Relaxed);
                 COPY_STAT[2].fetch_add(1, Ordering::Relaxed);
                 COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
@@ -9601,6 +9611,12 @@ impl Host {
             for (idx, val) in local.into_iter().enumerate() {
                 if val != 0 {
                     COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
+                }
+            }
+            for cls in 0..COPY_CLASSES {
+                let c = local[2 * cls];
+                if c != 0 {
+                    COPY_STAT[3 + cls].fetch_add(c, Ordering::Relaxed);
                 }
             }
             COPY_STAT[2].fetch_add(1, Ordering::Relaxed);
@@ -16969,7 +16985,7 @@ impl Meter {
             let ts_raw = [0, 1, 2, 3, 4].map(|i| TEX_SUB_US[i].swap(0, Ordering::Relaxed));
             let ss_raw = [0, 1, 2, 3, 4].map(|i| SMALL_SUB_US[i].swap(0, Ordering::Relaxed));
             let cs_raw = [0, 1, 2, 3, 4].map(|i| COPY_SUB_US[i].swap(0, Ordering::Relaxed));
-            let cn_raw = [0, 1, 2].map(|i| COPY_STAT[i].swap(0, Ordering::Relaxed));
+            let cn_raw = [0, 1, 2, 3, 4, 5, 6].map(|i| COPY_STAT[i].swap(0, Ordering::Relaxed));
             if ps_raw.iter().any(|&v| v > 0) {
                 let lf = line_frames.max(1.0);
                 let denom = 1000.0 * lf;
@@ -16979,11 +16995,11 @@ impl Meter {
                 let cs = cs_raw.map(|v| v as f64 / denom);
                 let cn = cn_raw.map(|v| v as f64 / lf);
                 tracing::info!(
-                    "  prep stages (ms/frame): ask={:.2} steps={:.2} flush={:.2} snap={:.2} tex={:.2} small={:.2} sparse={:.2} card={:.2} | tex[mips={:.2} take={:.2} drain={:.2} due={:.2} linger={:.2}] | small[sent_obj={:.2} take_heap={:.2} copy_send={:.2} readback={:.2} sig={:.2}] | copy[in={:.0} out={:.0} lists={:.1} prep={:.2} open={:.2} rec={:.2} exec={:.2} retire={:.2}]",
+                    "  prep stages (ms/frame): ask={:.2} steps={:.2} flush={:.2} snap={:.2} tex={:.2} small={:.2} sparse={:.2} card={:.2} | tex[mips={:.2} take={:.2} drain={:.2} due={:.2} linger={:.2}] | small[sent_obj={:.2} take_heap={:.2} copy_send={:.2} readback={:.2} sig={:.2}] | copy[in={:.0} out={:.0} (h={:.0} o={:.0} t={:.0} p={:.0}) lists={:.1} prep={:.2} open={:.2} rec={:.2} exec={:.2} retire={:.2}]",
                     ps[0], ps[1], ps[2], ps[3], ps[4], ps[5], ps[6], ps[7],
                     ts[0], ts[1], ts[2], ts[3], ts[4],
                     ss[0], ss[1], ss[2], ss[3], ss[4],
-                    cn[0], cn[1], cn[2], cs[0], cs[1], cs[2], cs[3], cs[4],
+                    cn[0], cn[1], cn[3], cn[4], cn[5], cn[6], cn[2], cs[0], cs[1], cs[2], cs[3], cs[4],
                 );
             }
             crate::list::record_priority_line();
@@ -20131,6 +20147,72 @@ impl Host {
         let buffer = self.uav_buffer_from(&heap, lead, size)?;
         note_buffer("unordered access, over a heap of its own", &buffer, size);
         Some((buffer, heap))
+    }
+
+    /// As [`Host::uav_buffer_in_heap`], backed by `D3D12_HEAP_TYPE_GPU_UPLOAD`
+    /// (CPU-visible Resizable BAR VRAM) and persistently mapped for WC CPU
+    /// writes (`ReadRange = 0..0`). Returns `None` if `GPU_UPLOAD` is not
+    /// supported or creation/mapping fails, so callers fall back to `DEFAULT`.
+    #[track_caller]
+    pub(crate) fn uav_buffer_in_gpu_upload_heap(
+        &self,
+        pool: Pool,
+        size: u64,
+        lead: u64,
+    ) -> Option<(ID3D12Resource, ID3D12Heap, *mut u8)> {
+        static GPU_UPLOAD_OK: OnceLock<bool> = OnceLock::new();
+        let supported = *GPU_UPLOAD_OK.get_or_init(|| {
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+            // SAFETY: plain query into a struct of its size.
+            let asked = unsafe {
+                self.device.CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS16,
+                    (&raw mut options).cast(),
+                    size_of_val(&options) as u32,
+                )
+            };
+            asked.is_ok() && options.GPUUploadHeapSupported.as_bool()
+        });
+        if !supported {
+            return None;
+        }
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: lead.saturating_add(size).max(1),
+            Properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+                ..Default::default()
+            },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain heap creation.
+        let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        let heap = match made.ok().and(heap) {
+            Some(heap) => heap,
+            None => {
+                tracing::warn!(size, "host buffers: GPU_UPLOAD heap unavailable for fed heap; falling back to DEFAULT");
+                return None;
+            }
+        };
+        let Some(buffer) = self.uav_buffer_from(&heap, lead, size) else {
+            tracing::warn!(size, "host buffers: CreatePlacedResource failed on GPU_UPLOAD heap; falling back to DEFAULT");
+            return None;
+        };
+        let mut data = std::ptr::null_mut();
+        let no_read = D3D12_RANGE { Begin: 0, End: 0 };
+        // SAFETY: persistent write-combined mapping (CPU writes only).
+        if let Err(error) = unsafe { buffer.Map(0, Some(&no_read), Some(&mut data)) } {
+            tracing::warn!(%error, size, "host buffers: Map failed on GPU_UPLOAD fed heap; falling back to DEFAULT");
+            return None;
+        }
+        crate::made::at("card buffer (GPU_UPLOAD)", size);
+        MADE[4].fetch_add(1, Ordering::Relaxed);
+        MADE[5].fetch_add(size, Ordering::Relaxed);
+        crate::hostmem::heap(pool, &heap);
+        crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
+        note_buffer("unordered access, over a GPU_UPLOAD heap of its own", &buffer, size);
+        Some((buffer, heap, data.cast()))
     }
 
     /// A buffer as [`Host::uav_buffer`]'s of `size` bytes placed at byte
