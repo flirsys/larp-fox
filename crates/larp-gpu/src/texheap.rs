@@ -401,6 +401,7 @@ mod tests {
                     desc,
                     D3D12_RESOURCE_STATE_COMMON.0,
                     grow.into(),
+                    super::small_candidate(desc).into(),
                     &mut texture,
                     &mut bytes,
                     &mut how,
