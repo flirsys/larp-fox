@@ -502,12 +502,10 @@ pub(crate) struct State {
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
     input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
-<<<<<<< HEAD
     /// Host pipelines already noted on `kept_pipelines_list` (avoids repeated
     /// `used_pipeline` + `keep` mutex locks on repeat PSO binds in one list).
     kept_pipelines_list: u64,
     kept_pipelines: crate::host::FastSet<usize>,
-=======
     /// Host-side vertex/index buffer views last emitted onto the active host
     /// command list, used to avoid redundant `IASetVertexBuffers` /
     /// `IASetIndexBuffer` calls when `input_vertex`/`input_index` invalidate
@@ -566,7 +564,6 @@ fn index_view_match(bound: Option<D3D12_INDEX_BUFFER_VIEW>, next: D3D12_INDEX_BU
             && a.SizeInBytes == next.SizeInBytes
             && a.Format == next.Format
     })
->>>>>>> 93b05cb (perf(gpu/draw): deduplicate host vertex/index buffer views in State::input_buffers)
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -2477,12 +2474,9 @@ impl State {
             input_vertex,
             input_index,
             input_copies,
-<<<<<<< HEAD
             kept_pipelines_list,
             kept_pipelines,
-=======
             host_input,
->>>>>>> 93b05cb (perf(gpu/draw): deduplicate host vertex/index buffer views in State::input_buffers)
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -2553,12 +2547,9 @@ impl State {
         *input_vertex = None;
         *input_index = None;
         input_copies.reuse();
-<<<<<<< HEAD
         *kept_pipelines_list = 0;
         kept_pipelines.reuse();
-=======
         host_input.clear();
->>>>>>> 93b05cb (perf(gpu/draw): deduplicate host vertex/index buffer views in State::input_buffers)
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -8287,7 +8278,6 @@ mod hud_scissors_reuse_tests {
 }
 
 #[cfg(test)]
-<<<<<<< HEAD
 mod slot_table_used_tests {
     use super::SlotTable;
 
@@ -8308,7 +8298,10 @@ mod slot_table_used_tests {
         s.used = true;
         s.release();
         assert!(s.built.words.is_empty());
-=======
+    }
+}
+
+#[cfg(test)]
 mod host_input_views_tests {
     use super::{HostInputViews, State, index_view_match, vertex_views_match};
     use windows::Win32::Graphics::Direct3D12::{D3D12_INDEX_BUFFER_VIEW, D3D12_VERTEX_BUFFER_VIEW};
@@ -8361,6 +8354,5 @@ mod host_input_views_tests {
         assert!(state.host_input.index.is_none());
         assert!(!vertex_views_match(&state.host_input.vertex, state.host_input.vertex_count, &[v0]));
         assert!(!index_view_match(state.host_input.index, ib0));
->>>>>>> 93b05cb (perf(gpu/draw): deduplicate host vertex/index buffer views in State::input_buffers)
     }
 }

@@ -121,6 +121,38 @@ pub(crate) fn opt_feed_unlocked() -> bool {
     )
 }
 
+/// [`opt_record_priority`]'s mode, read once.
+static RECORD_PRIORITY: OnceLock<u8> = OnceLock::new();
+
+/// `LARP_OPT_RECORD_PRIORITY` (opt-in, unlike the flags above): 1 (`1` or
+/// `on`) raises the title's recording threads to `THREAD_PRIORITY_HIGHEST`
+/// (`crate::list`'s `recording_priority`); 2 (`ab`) switches that at every
+/// frame-rate line, for a measurement in one run; 0 (unset or anything
+/// else) leaves them as the title made them.
+pub(crate) fn opt_record_priority() -> u8 {
+    *RECORD_PRIORITY.get_or_init(|| {
+        let mode = record_priority_mode(std::env::var("LARP_OPT_RECORD_PRIORITY").ok().as_deref());
+        tracing::info!(mode, "perf: title recording threads at HIGHEST priority (LARP_OPT_RECORD_PRIORITY)");
+        mode
+    })
+}
+
+/// [`opt_record_priority`]'s mode if it has been read (at the first reset of
+/// a title list), else 0, without reading it: a report line asks this and
+/// says nothing of the setting before the title has recorded anything.
+pub(crate) fn record_priority_if_read() -> u8 {
+    RECORD_PRIORITY.get().copied().unwrap_or(0)
+}
+
+/// The mode a value of `LARP_OPT_RECORD_PRIORITY` asks for: see
+/// [`opt_record_priority`].
+fn record_priority_mode(value: Option<&str>) -> u8 {
+    match value.map(str::trim) {
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("on") => 1,
+        Some(v) if v.eq_ignore_ascii_case("ab") => 2,
+        _ => 0,
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::{defer_mode_of, flag_on};
@@ -145,7 +177,12 @@ mod tests {
     }
 
     #[test]
+<<<<<<< HEAD
     fn defer_record_modes_and_off_by_default() {
+=======
+    fn record_priority_is_opt_in() {
+        use super::record_priority_mode;
+>>>>>>> cd5b1a4 (perf(gpu/list): opt-in HIGHEST priority for the title's recording threads)
         for (v, mode) in [
             (None, 0),
             (Some(""), 0),
@@ -153,6 +190,7 @@ mod tests {
             (Some("off"), 0),
             (Some("yes"), 0),
             (Some("1"), 1),
+<<<<<<< HEAD
             (Some("on"), 1),
             (Some("2"), 2),
             (Some(" Lazy "), 2),
@@ -161,6 +199,14 @@ mod tests {
 "), 3),
         ] {
             assert_eq!(defer_mode_of(v), mode, "{v:?}");
+=======
+            (Some(" on "), 1),
+            (Some("ON"), 1),
+            (Some("ab"), 2),
+            (Some("AB\r\n"), 2),
+        ] {
+            assert_eq!(record_priority_mode(v), mode, "{v:?}");
+>>>>>>> cd5b1a4 (perf(gpu/list): opt-in HIGHEST priority for the title's recording threads)
         }
     }
 }
