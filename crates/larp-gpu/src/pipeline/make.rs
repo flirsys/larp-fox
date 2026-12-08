@@ -420,18 +420,44 @@ static KEEP_GRAPHICS_PIPELINES: OnceLock<bool> = OnceLock::new();
 // Warn about comparable workloads at startup without imposing a hard limit.
 const STARTUP_COMMIT_HEADROOM_BYTES: u64 = 64 << 30;
 const LOW_COMMIT_HEADROOM_BYTES: u64 = 8 << 30;
-/// Stop retaining additional previously-drawn graphics pipelines once Windows
-/// commit headroom drops below 4 GiB so 16-32 GiB PCs cannot OOM.
+/// Default Windows commit headroom floor below which drawn-pipeline retention
+/// pauses to prevent OOM on 16-32 GiB PCs. Overridable via
+/// `LARP_DRAWN_COMMIT_FLOOR_MB` (clamped to `512..=65536` MiB).
 const DRAWN_LOW_COMMIT_HEADROOM_BYTES: u64 = 4 << 30;
+const DRAWN_COMMIT_FLOOR_MIN_MB: u64 = 512;
+const DRAWN_COMMIT_FLOOR_MAX_MB: u64 = 65_536;
+/// Hysteresis above the commit floor before retention automatically resumes.
+const DRAWN_COMMIT_RECOVERY_HYSTERESIS_BYTES: u64 = 512 << 20;
 const DRAWN_COMMIT_CHECK_STRIDE: u64 = 64;
 const COMMIT_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
+/// Minimum interval between `SystemCommit::sample()` checks while paused, so
+/// repeated calls when `WORLD_LOAD_MARKED` is stationary cannot spam Win32.
+const DRAWN_COMMIT_RECHECK_MS: u64 = 2_000;
 
 static DRAWN_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
 static DRAWN_COMMIT_WARNED: AtomicBool = AtomicBool::new(false);
+static DRAWN_COMMIT_LAST_CHECK_MS: AtomicU64 = AtomicU64::new(0);
 
 fn parse_keep_drawn_pipelines(value: Option<&str>) -> bool {
     !value.is_some_and(|v| {
         matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
+fn parse_drawn_commit_floor_mb(value: Option<&str>) -> u64 {
+    let default_mb = DRAWN_LOW_COMMIT_HEADROOM_BYTES >> 20;
+    let Some(raw) = value.map(str::trim).filter(|s| !s.is_empty()) else {
+        return default_mb;
+    };
+    raw.parse::<u64>()
+        .map(|mb| mb.clamp(DRAWN_COMMIT_FLOOR_MIN_MB, DRAWN_COMMIT_FLOOR_MAX_MB))
+        .unwrap_or(default_mb)
+}
+
+fn drawn_commit_floor_bytes() -> u64 {
+    static FLOOR: OnceLock<u64> = OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        parse_drawn_commit_floor_mb(std::env::var("LARP_DRAWN_COMMIT_FLOOR_MB").ok().as_deref()) << 20
     })
 }
 
@@ -446,26 +472,68 @@ fn keep_drawn_pipelines_enabled() -> bool {
 }
 
 fn drawn_commit_headroom_low(headroom_bytes: u64) -> bool {
-    headroom_bytes < DRAWN_LOW_COMMIT_HEADROOM_BYTES
+    headroom_bytes < drawn_commit_floor_bytes()
 }
 
-fn refresh_drawn_commit_guard() {
-    if DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
-        return;
+fn drawn_commit_next_low(was_low: bool, headroom_bytes: u64, floor_bytes: u64) -> bool {
+    if was_low {
+        headroom_bytes < floor_bytes.saturating_add(DRAWN_COMMIT_RECOVERY_HYSTERESIS_BYTES)
+    } else {
+        headroom_bytes < floor_bytes
     }
-    if let Some(commit) = SystemCommit::sample()
-        && drawn_commit_headroom_low(commit.headroom())
-    {
+}
+
+fn commit_clock_ms() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+fn refresh_drawn_commit_guard_with(commit: SystemCommit) {
+    let floor = drawn_commit_floor_bytes();
+    let was_low = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
+    let next_low = drawn_commit_next_low(was_low, commit.headroom(), floor);
+    if !was_low && next_low {
+        DRAWN_COMMIT_LAST_CHECK_MS.store(commit_clock_ms(), Ordering::Relaxed);
         DRAWN_COMMIT_LOW.store(true, Ordering::Relaxed);
         if !DRAWN_COMMIT_WARNED.swap(true, Ordering::Relaxed) {
             tracing::warn!(
                 used_mib = commit.used >> 20,
                 limit_mib = commit.limit >> 20,
                 headroom_mib = commit.headroom() >> 20,
-                floor_mib = DRAWN_LOW_COMMIT_HEADROOM_BYTES >> 20,
-                "pipelines: Windows commit headroom fell below 4 GiB; pausing drawn-pipeline and quad mask variant retention to avoid OOM"
+                floor_mib = floor >> 20,
+                "pipelines: Windows commit headroom fell below floor; pausing drawn-pipeline and quad mask variant retention to avoid OOM"
             );
         }
+    } else if was_low && !next_low {
+        DRAWN_COMMIT_LOW.store(false, Ordering::Relaxed);
+        DRAWN_COMMIT_WARNED.store(false, Ordering::Relaxed);
+        tracing::info!(
+            used_mib = commit.used >> 20,
+            limit_mib = commit.limit >> 20,
+            headroom_mib = commit.headroom() >> 20,
+            floor_mib = floor >> 20,
+            "pipelines: Windows commit headroom recovered above floor; resuming drawn-pipeline retention"
+        );
+    }
+}
+
+fn refresh_drawn_commit_guard() {
+    let was_low = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
+    if was_low {
+        let now = commit_clock_ms();
+        let prev = DRAWN_COMMIT_LAST_CHECK_MS.load(Ordering::Relaxed);
+        if now.saturating_sub(prev) < DRAWN_COMMIT_RECHECK_MS {
+            return;
+        }
+        if DRAWN_COMMIT_LAST_CHECK_MS
+            .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+    }
+    if let Some(commit) = SystemCommit::sample() {
+        refresh_drawn_commit_guard_with(commit);
     }
 }
 
@@ -1774,8 +1842,8 @@ fn progress() {
                         }
                         commit_warning_active = low;
                     }
-                    if keep_drawn_pipelines_enabled() && drawn_commit_headroom_low(commit.headroom()) {
-                        refresh_drawn_commit_guard();
+                    if keep_drawn_pipelines_enabled() {
+                        refresh_drawn_commit_guard_with(commit);
                     }
                 }
             }
@@ -3063,6 +3131,21 @@ mod tests {
         assert!(drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES - 1));
         assert!(!drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES));
         assert!(!drawn_commit_headroom_low(16 << 30));
+
+        assert_eq!(parse_drawn_commit_floor_mb(None), 4096);
+        assert_eq!(parse_drawn_commit_floor_mb(Some("")), 4096);
+        assert_eq!(parse_drawn_commit_floor_mb(Some("invalid")), 4096);
+        assert_eq!(parse_drawn_commit_floor_mb(Some("2048")), 2048);
+        assert_eq!(parse_drawn_commit_floor_mb(Some("128")), DRAWN_COMMIT_FLOOR_MIN_MB);
+        assert_eq!(parse_drawn_commit_floor_mb(Some("999999")), DRAWN_COMMIT_FLOOR_MAX_MB);
+
+        let floor = 2048u64 << 20;
+        assert!(drawn_commit_next_low(false, floor - 1, floor));
+        assert!(!drawn_commit_next_low(false, floor, floor));
+        // Hysteresis keeps low latched until headroom clears floor + 512 MiB.
+        assert!(drawn_commit_next_low(true, floor, floor));
+        assert!(drawn_commit_next_low(true, floor + DRAWN_COMMIT_RECOVERY_HYSTERESIS_BYTES - 1, floor));
+        assert!(!drawn_commit_next_low(true, floor + DRAWN_COMMIT_RECOVERY_HYSTERESIS_BYTES, floor));
     }
 
     #[test]

@@ -6114,7 +6114,7 @@ fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> usize {
 /// 64 KiB piece; the compare hashes the whole piece for each and stores
 /// the hash, so the second of them may find it stored already and not
 /// flag it.
-fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(usize, u32)> {
+fn flagged_pieces(flags: &[(usize, u32, bool)]) -> FastSet<(usize, u32)> {
     flags.iter().filter(|f| f.2).map(|f| (f.0, f.1)).collect()
 }
 
@@ -9669,15 +9669,30 @@ impl Host {
             crate::cardzones::layer(&list, ahead, "layer: texture uploads");
             // Each texture moves once to the copy state and once out of it,
             // however many uploads of it the drain has.
-            let mut seen = std::collections::BTreeSet::new();
             // (Each with its texture, made here if neither the texture
             // thread nor a slot needed it yet; one the host had no memory
             // for has no copy and no state.)
-            let textures: Vec<(&crate::texevents::Hosted, &ID3D12Resource)> = drained
-                .uploads
-                .iter()
-                .map(|u| &*u.hosted)
-                .filter(|h| seen.insert(std::ptr::from_ref(*h) as usize))
+            thread_local! {
+                static DRAIN_SEEN: std::cell::RefCell<FastSet<usize>> =
+                    std::cell::RefCell::new(FastSet::default());
+            }
+            let unique_hosted: Vec<&crate::texevents::Hosted> = DRAIN_SEEN.with(|cell| {
+                let mut seen = cell.borrow_mut();
+                seen.clear();
+                let out = drained
+                    .uploads
+                    .iter()
+                    .map(|u| &*u.hosted)
+                    .filter(|h| seen.insert(std::ptr::from_ref(*h) as usize))
+                    .collect();
+                seen.clear();
+                if seen.capacity() > 4096 {
+                    seen.shrink_to(1024);
+                }
+                out
+            });
+            let textures: Vec<(&crate::texevents::Hosted, &ID3D12Resource)> = unique_hosted
+                .into_iter()
                 .filter_map(|h| Some((h, h.texture(crate::texevents::Maker::Drain)?)))
                 .collect();
             let to_copy: Vec<D3D12_RESOURCE_BARRIER> = textures
@@ -9958,17 +9973,28 @@ impl Host {
         let ahead = coalesce.is_none();
         self.graphics_send(crate::queues::SEND_OBJECT_TEXTURES, |t| uploads.iter().any(|u| t.textures.contains_key(&(std::sync::Arc::as_ptr(&u.host) as usize))));
         // Each texture is taken once to the copy layout and once out of it.
-        let mut seen = std::collections::BTreeSet::new();
+        thread_local! {
+            static OBJECT_SEEN: std::cell::RefCell<FastSet<usize>> =
+                std::cell::RefCell::new(FastSet::default());
+        }
         let mut to_copy = Vec::new();
         let mut back = Vec::new();
-        for u in &uploads {
-            if !seen.insert(std::sync::Arc::as_ptr(&u.host) as usize) {
-                continue;
+        OBJECT_SEEN.with(|cell| {
+            let mut seen = cell.borrow_mut();
+            seen.clear();
+            for u in &uploads {
+                if !seen.insert(std::sync::Arc::as_ptr(&u.host) as usize) {
+                    continue;
+                }
+                let (there, from) = crate::barriers::bracket(&u.host, crate::barriers::ACCESS_COPY_DEST);
+                to_copy.extend(there);
+                back.extend(from);
             }
-            let (there, from) = crate::barriers::bracket(&u.host, crate::barriers::ACCESS_COPY_DEST);
-            to_copy.extend(there);
-            back.extend(from);
-        }
+            seen.clear();
+            if seen.capacity() > 4096 {
+                seen.shrink_to(1024);
+            }
+        });
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list for the texture events' uploads into texture objects"));
         };
@@ -10819,7 +10845,7 @@ impl Host {
             // plans have run, and their dwords are given to no other plan
             // before these are done with (`card_done`).
             let differs = unsafe { std::slice::from_raw_parts(differs as *const u32, dwords) };
-            let mut seen = std::collections::HashSet::new();
+            let mut seen: FastSet<(usize, usize, usize)> = FastSet::default();
             for plan in plans {
                 let flags: Vec<(usize, u32, bool)> = plan
                     .ranges
@@ -11038,6 +11064,10 @@ impl Host {
             )
         };
         let mut pieces: Vec<Piece> = Vec::new();
+        // Reused across all plans in the landing batch (avoids per-plan
+        // SipHash HashMap/HashSet and flags Vec heap allocations).
+        let mut tickets: FastMap<(usize, u32), u32> = FastMap::default();
+        let mut seen: FastSet<(usize, usize, usize)> = FastSet::default();
         for plan in plans {
             if plan.ranges.is_empty() {
                 continue;
@@ -11046,8 +11076,7 @@ impl Host {
                 return false;
             }
             // Pieces (copy, number) the compare flagged, with their ticket.
-            let mut tickets: std::collections::HashMap<(usize, u32), u32> = std::collections::HashMap::new();
-            let mut flags: Vec<(usize, u32, bool)> = Vec::new();
+            tickets.clear();
             for r in &plan.ranges {
                 let copy = Arc::as_ptr(&r.shadow) as usize;
                 for p in 0..r.span.pieces {
@@ -11065,26 +11094,24 @@ impl Host {
                         }
                         tickets.insert((copy, r.span.first + p), entry);
                     }
-                    flags.push((copy, r.span.first + p, flag != 0));
                 }
             }
-            let fetched = flagged_pieces(&flags);
-            let mut seen = std::collections::HashSet::new();
+            if tickets.is_empty() {
+                continue;
+            }
+            seen.clear();
             for r in &plan.ranges {
                 let copy = Arc::as_ptr(&r.shadow) as usize;
                 for p in 0..r.span.pieces {
                     let piece = r.span.first + p;
-                    if !fetched.contains(&(copy, piece)) {
+                    let Some(&k) = tickets.get(&(copy, piece)) else {
                         continue;
-                    }
+                    };
                     let (lo, hi) = r.shadow.card_piece(&r.span, p);
                     if lo >= hi || !seen.insert((copy, lo, hi)) {
                         continue;
                     }
                     let from = inflight_piece_from(&r.span, p);
-                    let Some(&k) = tickets.get(&(copy, piece)) else {
-                        return false;
-                    };
                     if lo < from || (hi - from) as u64 > INFLIGHT_SLOT {
                         return false;
                     }
@@ -11332,7 +11359,7 @@ impl Host {
         &self,
         plan: &CardPlan,
         submitted: &mut [u64; 2],
-        seen: &mut std::collections::HashSet<(usize, usize, usize)>,
+        seen: &mut FastSet<(usize, usize, usize)>,
     ) {
         let _zone = larp_tracy::zone!("card copies back");
         if plan.ranges.is_empty() {
@@ -12951,7 +12978,7 @@ impl Host {
         // For copies in the card's memory the compare has run there: the
         // pieces that differ are fetched and merged.
         if let Some(card) = &card {
-            self.card_back(card, &mut submitted, &mut std::collections::HashSet::new());
+            self.card_back(card, &mut submitted, &mut FastSet::default());
         }
         hand_back(&back);
         if let Some(card) = card {
