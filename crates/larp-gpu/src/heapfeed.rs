@@ -338,8 +338,6 @@ static FEED: Mutex<Feed> = Mutex::new(Feed::new());
 /// backed by `D3D12_HEAP_TYPE_GPU_UPLOAD` (0 when using the `DEFAULT` + copy
 /// queue fallback).
 static DIRECT_PTR: AtomicUsize = AtomicUsize::new(0);
-/// Number of threads currently writing directly into [`DIRECT_PTR`].
-static DIRECT_WRITING: AtomicUsize = AtomicUsize::new(0);
 /// Copy of `cards_own` behind an `RwLock` so concurrent direct writers never
 /// contend on a mutex and `cards_own()` swaps wait for all active writers.
 static DIRECT_CARDS_OWN: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
@@ -380,14 +378,6 @@ fn wc_fence() {
     std::sync::atomic::fence(Ordering::SeqCst);
 }
 
-struct DirectGuard;
-impl Drop for DirectGuard {
-    fn drop(&mut self) {
-        wc_fence();
-        DIRECT_WRITING.fetch_sub(1, Ordering::Release);
-    }
-}
-
 /// Copies `len` bytes from `src` into BAR1 `dst` at heap offset `heap_off`,
 /// holding only the 64 KiB stripe lock(s) touched by `[heap_off, heap_off+len)`
 /// in ascending order (deadlock-free, linearizable for overlapping writes,
@@ -425,22 +415,17 @@ fn direct_copy_striped(src: usize, dst: *mut u8, len: usize, heap_off: usize) {
     drop(guards);
 }
 
-/// Waits for any in-flight direct BAR1 writes to finish and flush their WC
-/// store buffers before a host submission executes GPU lists.
+/// Flushes this core's WC store buffers before a host submission executes GPU
+/// lists. Every `written()` call already flushes its own core's WC buffers via
+/// `wc_fence()` before returning to the title (before the title submits any
+/// command list depending on those bytes), and the `GPU_UPLOAD` heap lives for
+/// the whole process (no staging arena reuse), so the submit thread never
+/// needs to wait for unrelated worker threads recording future frames.
+#[inline]
 pub(crate) fn sync_direct() {
-    if DIRECT_PTR.load(Ordering::Acquire) == 0 {
-        return;
+    if DIRECT_PTR.load(Ordering::Acquire) != 0 {
+        wc_fence();
     }
-    let mut turns = 0u32;
-    while DIRECT_WRITING.load(Ordering::Acquire) != 0 {
-        turns += 1;
-        match turns {
-            0..=256 => std::hint::spin_loop(),
-            257..=512 => std::thread::yield_now(),
-            _ => std::thread::sleep(std::time::Duration::from_micros(50)),
-        }
-    }
-    wc_fence();
 }
 
 /// The transient pool's title range `[from, to)` ([`transient_pool`]).
@@ -1362,8 +1347,6 @@ pub fn written(address: usize, len: usize, event: Event) {
     if stop != 0 {
         let direct = DIRECT_PTR.load(Ordering::Acquire) as *mut u8;
         if !direct.is_null() {
-            DIRECT_WRITING.fetch_add(1, Ordering::Acquire);
-            let _guard = DirectGuard;
             let own = DIRECT_CARDS_OWN.read().unwrap_or_else(|e| e.into_inner());
             let (from, to) = (address.max(start), end.min(stop));
             if from < to {
@@ -1376,6 +1359,9 @@ pub fn written(address: usize, len: usize, event: Event) {
                     kept += b - a;
                     count(2 * event as usize, 1);
                     count(2 * event as usize + 1, (b - a) as u64);
+                }
+                if kept > 0 {
+                    wc_fence();
                 }
                 let passed = to - from;
                 if kept < passed {
