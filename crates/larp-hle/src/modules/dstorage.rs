@@ -551,16 +551,40 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
-/// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler) {
-    #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
+/// `LARP_DSTORAGE_PRIORITY`: the workers' thread priority, `low` (below normal),
+/// `lowest` (-2), `normal` (0), or a number (-2 to 2); unset defaults to below normal
+/// (`THREAD_PRIORITY_BELOW_NORMAL`). Lowering to `lowest` lets render threads win CPU
+/// cores when asset streaming and drawing compete simultaneously (ported from turbolarp).
+#[cfg(windows)]
+fn worker_priority() {
+    static PRIORITY: OnceLock<i32> = OnceLock::new();
+    let p = *PRIORITY.get_or_init(|| {
+        let default = windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL;
+        let Ok(v) = std::env::var("LARP_DSTORAGE_PRIORITY") else {
+            return default;
+        };
+        let p = match v.trim().to_ascii_lowercase().as_str() {
+            "low" | "below_normal" => -1,
+            "lowest" => -2,
+            "normal" => 0,
+            n => n.parse::<i32>().map_or(default, |val| val.clamp(-2, 2)),
+        };
+        tracing::info!(priority = p, "dstorage: workers' thread priority (LARP_DSTORAGE_PRIORITY)");
+        p
+    });
+    // SAFETY: pseudo-handle is valid for the current thread.
     unsafe {
         windows_sys::Win32::System::Threading::SetThreadPriority(
             windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+            p,
         );
     }
+}
+
+/// A worker: runs the next read of the most deserving queue.
+fn work(scheduler: &'static Scheduler) {
+    #[cfg(windows)]
+    worker_priority();
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {

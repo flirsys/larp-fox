@@ -16036,10 +16036,29 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 
 const BUFFERS: u32 = 2;
 
-/// The swap chain's back buffers: [`BUFFERS`], or more where Streamline's
+/// The swap chain's back buffers: [`swap_buffers`], or more where Streamline's
 /// frame generation owns it (`crate::slfg::buffers`).
 fn buffers() -> u32 {
-    if crate::slfg::ready() { crate::slfg::buffers() } else { BUFFERS }
+    if crate::slfg::ready() { crate::slfg::buffers() } else { swap_buffers() }
+}
+
+/// `LARP_SWAP_BUFFERS=<2..=8>`: back buffer count for the host swap chain
+/// ([`BUFFERS`] unless set). With 3 buffers (ported from turbolarp), the graphics
+/// queue can start rendering the next frame without stalling for the display to
+/// release the previous back buffer.
+fn swap_buffers() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let n = std::env::var("LARP_SWAP_BUFFERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|n| (2..=8).contains(n))
+            .unwrap_or(BUFFERS);
+        if n != BUFFERS {
+            tracing::info!(buffers = n, "swap chain: back buffers (LARP_SWAP_BUFFERS)");
+        }
+        n
+    })
 }
 
 /// Whether the swap chain was made to present without waiting for the
