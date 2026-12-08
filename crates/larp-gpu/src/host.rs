@@ -2266,6 +2266,11 @@ pub(crate) fn log_removal_context() {
 static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
+/// Per-stage breakdown of `SUBMISSION_US[0]` (preparing microseconds) since the
+/// last frame-rate line: `[ask, steps, flush, snap, tex, small, sparse, card]`.
+static PREP_STAGES_US: [std::sync::atomic::AtomicU64; 8] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
 /// After submissions: shader-written ranges compared and copied back into
 /// title memory (microseconds, bytes that differed), since the last
 /// frame-rate line.
@@ -5683,6 +5688,10 @@ struct Deferred {
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: FastSet<(usize, usize, usize)>,
+    /// Shader-written buffer ranges already pushed as `Step::GpuWrite` since
+    /// the last title copy or intervening refresh of the same buffer.
+    gpu_written: FastSet<(usize, usize, usize)>,
+    gpu_written_ptrs: FastSet<usize>,
     /// Textures the list has used ([`HostList::first_use`]).
     textures: FastSet<usize>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
@@ -5758,6 +5767,8 @@ impl Deferred {
             held_batches,
             held,
             refreshed,
+            gpu_written,
+            gpu_written_ptrs,
             textures,
             writes,
             backs,
@@ -5786,6 +5797,8 @@ impl Deferred {
         held_batches.reuse();
         held.reuse();
         refreshed.reuse();
+        gpu_written.reuse();
+        gpu_written_ptrs.reuse();
         textures.reuse();
         writes.reuse();
         backs.reuse();
@@ -6468,16 +6481,31 @@ impl Touch {
             }
             {
                 let deferred = list.deferred();
+                let mut last_read_key = 0usize;
+                let mut last_read_range = (0usize, 0usize);
                 for step in &deferred.copies {
                     match step {
                         Step::Refresh(shadow, address, len, _) | Step::Exact(shadow, address, len, _) => {
-                            add(&mut t.reads, Arc::as_ptr(shadow) as usize, *address, *address + *len)
+                            let key = Arc::as_ptr(shadow) as usize;
+                            let (a, b) = (*address, *address + *len);
+                            if key == last_read_key && a <= last_read_range.1 && b >= last_read_range.0 {
+                                last_read_range = (last_read_range.0.min(a), last_read_range.1.max(b));
+                            } else {
+                                if last_read_key != 0 {
+                                    add(&mut t.reads, last_read_key, last_read_range.0, last_read_range.1);
+                                }
+                                last_read_key = key;
+                                last_read_range = (a, b);
+                            }
                         }
                         Step::GpuWrite(shadow, address, len) => {
                             add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len)
                         }
                         _ => {}
                     }
+                }
+                if last_read_key != 0 {
+                    add(&mut t.reads, last_read_key, last_read_range.0, last_read_range.1);
                 }
                 for &key in deferred.copies_held.keys() {
                     t.held.insert(key);
@@ -10617,16 +10645,21 @@ impl Host {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
                     crate::cardzones::layer(list, false, "layer: compare of card copies");
-                    // What the submission's shaders wrote, first.
-                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                pResource: std::mem::ManuallyDrop::new(None),
-                            }),
-                        },
-                    }]);
+                    // What the submission's shaders wrote, first (targeted per
+                    // compared buffer to avoid a full-GPU L2 UAV flush).
+                    let mut uav_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(compares.len());
+                    let mut seen_uav: Vec<*mut std::ffi::c_void> = Vec::with_capacity(compares.len());
+                    for run in &compares {
+                        let buf = &plan.ranges[run.owner].shadow.buffer;
+                        let raw = buf.as_raw();
+                        if !seen_uav.contains(&raw) {
+                            seen_uav.push(raw);
+                            uav_barriers.push(uav_barrier_for(buf));
+                        }
+                    }
+                    if !uav_barriers.is_empty() {
+                        list.ResourceBarrier(&uav_barriers);
+                    }
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
@@ -10647,15 +10680,9 @@ impl Host {
                     // every compare of the list, the pieces they flagged go
                     // to slots in the PC's memory.
                     if flown && let Some(inflight) = &work.inflight {
-                        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                    pResource: std::mem::ManuallyDrop::new(None),
-                                }),
-                            },
-                        }]);
+                        // Only `work.differs.0` was written by the compare pass
+                        // and read by the inflight-fetch shader.
+                        list.ResourceBarrier(&[uav_barrier_for(&work.differs.0)]);
                         list.SetComputeRootSignature(&inflight.root);
                         list.SetPipelineState(&inflight.pso);
                         list.SetComputeRootUnorderedAccessView(2, work.differs.0.GetGPUVirtualAddress());
@@ -12516,6 +12543,9 @@ impl Host {
             });
         }
         crate::vmcalls::set(crate::vmcalls::Phase::Refresh);
+        let t_steps = std::time::Instant::now();
+        PREP_STAGES_US[0].fetch_add((t_steps - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
+        let settled_before_steps = settled;
         let mut noted = PreludeNotes::default();
         // Where groups of `lists` end ([`Host::send_groups`]), and per run
         // the group its list is in.
@@ -12612,10 +12642,17 @@ impl Host {
             }
         }
         crate::submitzones::to(crate::submitzones::Place::Flush);
+        let t_flush = std::time::Instant::now();
+        PREP_STAGES_US[1].fetch_add(
+            (t_flush - t_steps).saturating_sub(settled.saturating_sub(settled_before_steps)).as_micros() as u64,
+            Ordering::Relaxed,
+        );
         batch.flush();
         batch.refreshes.reuse();
         batch.index.reuse();
         BATCH_POOL.with(|b| *b.borrow_mut() = batch);
+        let t_snap = std::time::Instant::now();
+        PREP_STAGES_US[2].fetch_add((t_snap - t_flush).as_micros() as u64, Ordering::Relaxed);
         crate::submitzones::to(crate::submitzones::Place::Snapshots);
         crate::watch::ask_once_end();
         crate::vmcalls::set(crate::vmcalls::Phase::Snapshot);
@@ -12629,6 +12666,9 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::SnapshotUs, snapshots.elapsed().as_micros() as u64);
         }
+        let settled_before_tex = settled;
+        let t_tex = std::time::Instant::now();
+        PREP_STAGES_US[3].fetch_add((t_tex - t_snap).as_micros() as u64, Ordering::Relaxed);
         crate::vmcalls::set(crate::vmcalls::Phase::CardBefore);
         // Copies in the card's memory: what changed on their CPU side goes
         // up ahead of the lists, and a compare of what the shaders may
@@ -12652,6 +12692,11 @@ impl Host {
         // ahead of this submission's lists, then the slots the events wrote.
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
         self.texture_send(this_submission, prelude_sends.as_mut());
+        let t_small = std::time::Instant::now();
+        PREP_STAGES_US[4].fetch_add(
+            (t_small - t_tex).saturating_sub(settled.saturating_sub(settled_before_tex)).as_micros() as u64,
+            Ordering::Relaxed,
+        );
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
         // the check's sweep, once a frame.
@@ -12713,10 +12758,14 @@ impl Host {
         // submission are sent so the copy queue completes and signals
         // concurrently with sparse/card_before/Touch::of prep work.
         self.signal_copies();
+        let t_sparse = std::time::Instant::now();
+        PREP_STAGES_US[5].fetch_add((t_sparse - t_small).as_micros() as u64, Ordering::Relaxed);
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
         crate::sparse::send(self);
+        let t_card = std::time::Instant::now();
+        PREP_STAGES_US[6].fetch_add((t_card - t_sparse).as_micros() as u64, Ordering::Relaxed);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs);
         let card = self.card_before(runs, &back, flown, prelude_sends.as_mut());
@@ -12733,6 +12782,7 @@ impl Host {
             false
         };
         let prepared = std::time::Instant::now();
+        PREP_STAGES_US[7].fetch_add((prepared - t_card).as_micros() as u64, Ordering::Relaxed);
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
         // flights they need. (Every signal of a host queue is made under the
@@ -14282,6 +14332,8 @@ impl HostList {
     fn clear_refreshed(&self, deferred: &mut Deferred) {
         self.refresh_epoch.fetch_add(1, Ordering::Release);
         deferred.refreshed.clear();
+        deferred.gpu_written.clear();
+        deferred.gpu_written_ptrs.clear();
         self.refresh_epoch.fetch_add(1, Ordering::Release);
     }
 
@@ -14466,6 +14518,10 @@ impl HostList {
         let mut deferred = self.deferred();
         let key = (ptr, address, len);
         if deferred.refreshed.insert(key) {
+            if !deferred.gpu_written_ptrs.is_empty() && deferred.gpu_written_ptrs.contains(&ptr) {
+                deferred.gpu_written.clear();
+                deferred.gpu_written_ptrs.clear();
+            }
             deferred
                 .copies
                 .push(Step::Refresh(shadow.clone(), address, len, ask));
@@ -14495,6 +14551,10 @@ impl HostList {
         // Apart from a plain refresh of the same range.
         let key = (ptr, address, tagged);
         if deferred.refreshed.insert(key) {
+            if !deferred.gpu_written_ptrs.is_empty() && deferred.gpu_written_ptrs.contains(&ptr) {
+                deferred.gpu_written.clear();
+                deferred.gpu_written_ptrs.clear();
+            }
             deferred.copies.push(Step::Exact(shadow.clone(), address, len, ask));
         }
         let cur_id = self.id.load(Ordering::Acquire);
@@ -14510,10 +14570,15 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
-        self.has_gpu_write.store(true, Ordering::Relaxed);
-        self.deferred()
-            .copies
-            .push(Step::GpuWrite(shadow.clone(), address, len));
+        let ptr = std::sync::Arc::as_ptr(shadow) as usize;
+        let mut deferred = self.deferred();
+        if deferred.gpu_written.insert((ptr, address, len)) {
+            deferred.gpu_written_ptrs.insert(ptr);
+            self.has_gpu_write.store(true, Ordering::Relaxed);
+            deferred
+                .copies
+                .push(Step::GpuWrite(shadow.clone(), address, len));
+        }
     }
 
     /// A read back: once the list has run, `rows` rows of `row` bytes go
@@ -16827,6 +16892,15 @@ impl Meter {
                 tracing::info!("{}", card_memory_line(groups));
             }
             crate::reflex::line();
+            let ps_raw = [0, 1, 2, 3, 4, 5, 6, 7].map(|i| PREP_STAGES_US[i].swap(0, Ordering::Relaxed));
+            if ps_raw.iter().any(|&v| v > 0) {
+                let denom = 1000.0 * line_frames.max(1.0);
+                let ps = ps_raw.map(|v| v as f64 / denom);
+                tracing::info!(
+                    "  prep stages (ms/frame): ask={:.2} steps={:.2} flush={:.2} snap={:.2} tex={:.2} small={:.2} sparse={:.2} card={:.2}",
+                    ps[0], ps[1], ps[2], ps[3], ps[4], ps[5], ps[6], ps[7]
+                );
+            }
             crate::list::record_priority_line();
             crate::cardzones::report();
             crate::shadow::memory_line();

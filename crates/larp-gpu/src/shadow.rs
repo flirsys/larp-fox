@@ -555,6 +555,9 @@ struct Pending {
     list: Vec<(usize, usize)>,
     set: crate::host::FastSet<(usize, usize)>,
     closed: crate::host::FastSet<(usize, usize)>,
+    /// Last submission number (`PREPARED`) that declared each range, so repeat
+    /// `Shadow::writing` calls within the same submission skip `self.flights.lock()`.
+    declared_at: crate::host::FastMap<(usize, usize), u64>,
 }
 
 impl Pending {
@@ -569,12 +572,13 @@ impl Pending {
     }
 
     fn retain(&mut self, mut keep: impl FnMut(&(usize, usize)) -> bool) {
-        let (set, closed) = (&mut self.set, &mut self.closed);
+        let (set, closed, declared_at) = (&mut self.set, &mut self.closed, &mut self.declared_at);
         self.list.retain(|r| {
             let kept = keep(r);
             if !kept {
                 set.remove(r);
                 closed.remove(r);
+                declared_at.remove(r);
             }
             kept
         });
@@ -2488,11 +2492,14 @@ impl Shadow {
         }
         // Counted for this submission (once), whether or not an earlier one
         // still holds the range (the copy-back runs on its own thread).
-        {
+        let prepared = PREPARED.load(Ordering::Relaxed);
+        let already_in_sub = pending.declared_at.get(&range).copied() == Some(prepared);
+        if !already_in_sub {
             let mut flights = locked(&self.flights, 3);
             #[cfg(feature = "diagnostics")]
             SNAP_STATS[11].fetch_add(flights.0.len() as u64, Ordering::Relaxed);
-            flights.declare(range, PREPARED.load(Ordering::Relaxed));
+            flights.declare(range, prepared);
+            pending.declared_at.insert(range, prepared);
         }
         // Dispatches declare the same ranges thousands of times. A range
         // declared closed only (`closing`) has no snapshot yet: it gets one
