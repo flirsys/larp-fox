@@ -3981,6 +3981,10 @@ pub(crate) struct HostList {
     /// [`HostList::skippable_after_steps`] does not skip submitting a list that
     /// carries barriers.
     has_barrier: std::sync::atomic::AtomicBool,
+    /// True after [`HostList::defer_gpu_write`] pushed a `Step::GpuWrite`, so
+    /// [`declared_writes`] skips scanning `deferred.copies` in O(1) for lists
+    /// with no shader buffer writes.
+    has_gpu_write: std::sync::atomic::AtomicBool,
     /// True for title-owned command lists created by `crate::list`; false for
     /// internal layer lists (`present`, `rt`, `capture`, `passrec`), which
     /// record commands directly onto the host list without touching `deferred`.
@@ -8524,9 +8528,11 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
         );
     };
     for list in runs {
-        for step in &list.deferred().copies {
-            if let Step::GpuWrite(shadow, address, len) = step {
-                add(shadow, *address, *len);
+        if list.has_gpu_write.load(Ordering::Relaxed) {
+            for step in &list.deferred().copies {
+                if let Step::GpuWrite(shadow, address, len) = step {
+                    add(shadow, *address, *len);
+                }
             }
         }
         // What the list's card copies write ([`copy_late`]).
@@ -8855,6 +8861,7 @@ impl Host {
                 away: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
                 has_barrier: std::sync::atomic::AtomicBool::new(false),
+                has_gpu_write: std::sync::atomic::AtomicBool::new(false),
                 title: false,
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 twins: Mutex::default(),
@@ -12418,17 +12425,35 @@ impl Host {
                 let (spans, ranges) = &mut *cell.borrow_mut();
                 spans.reuse();
                 ranges.reuse();
+                let mut last_key = 0usize;
+                let mut last_span = (usize::MAX, 0usize);
                 for list in runs {
                     for step in &list.deferred().copies {
                         if let Step::Refresh(shadow, address, len, _) = step
                             && !shadow.unwatched()
                         {
-                            let span = spans
-                                .entry(std::sync::Arc::as_ptr(shadow) as usize)
-                                .or_insert((*address, *address + *len));
-                            *span = (span.0.min(*address), span.1.max(*address + *len));
+                            let key = std::sync::Arc::as_ptr(shadow) as usize;
+                            let end = *address + *len;
+                            if key == last_key {
+                                last_span = (last_span.0.min(*address), last_span.1.max(end));
+                            } else {
+                                if last_key != 0 {
+                                    spans
+                                        .entry(last_key)
+                                        .and_modify(|s| *s = (s.0.min(last_span.0), s.1.max(last_span.1)))
+                                        .or_insert(last_span);
+                                }
+                                last_key = key;
+                                last_span = (*address, end);
+                            }
                         }
                     }
+                }
+                if last_key != 0 {
+                    spans
+                        .entry(last_key)
+                        .and_modify(|s| *s = (s.0.min(last_span.0), s.1.max(last_span.1)))
+                        .or_insert(last_span);
                 }
                 // The sources of steps done on the card ([`copy_late`],
                 // [`refresh_late`]): whether the title wrote them under the
@@ -13600,6 +13625,7 @@ impl HostList {
         self.away.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.has_away.store(false, Ordering::Relaxed);
         self.has_barrier.store(false, Ordering::Relaxed);
+        self.has_gpu_write.store(false, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.pass_state.store(PASS_STATE_NONE, Ordering::Relaxed);
@@ -14484,6 +14510,7 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
+        self.has_gpu_write.store(true, Ordering::Relaxed);
         self.deferred()
             .copies
             .push(Step::GpuWrite(shadow.clone(), address, len));
@@ -15167,6 +15194,7 @@ impl HostList {
         if !had_deferred {
             return false;
         }
+        let has_planned = PLANNED.with(|p| !p.borrow().is_empty());
         for step in &self.deferred().copies {
             // The profiler's zone of the step, by kind (fine zones).
             let _zone = if larp_tracy::fine() {
@@ -15200,10 +15228,12 @@ impl HostList {
                     #[cfg(not(feature = "diagnostics"))]
                     let _ = made;
                     // On the card, behind the flights ([`copy_late`]).
-                    if let Some((source, dest, extra)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
-                        Some(Planned::Copy(a, b, _, _, extra)) => Some((a.clone(), b.clone(), extra.clone())),
-                        _ => None,
-                    }) {
+                    if has_planned
+                        && let Some((source, dest, extra)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
+                            Some(Planned::Copy(a, b, _, _, extra)) => Some((a.clone(), b.clone(), extra.clone())),
+                            _ => None,
+                        })
+                    {
                         self.copy_on_card(&source, &dest, dst, src, len, batch);
                         CARD_ORDER[0].fetch_add(1, Ordering::Relaxed);
                         CARD_ORDER[1].fetch_add(len as u64, Ordering::Relaxed);
@@ -15237,10 +15267,12 @@ impl HostList {
                     #[cfg(not(feature = "diagnostics"))]
                     let _ = made;
                     // On the card, in the list's prelude ([`fill_late`]).
-                    if let Some((shadow, chunk, at, from)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
-                        Some(Planned::Fill(shadow, chunk, at, from, ..)) => Some((shadow.clone(), chunk.clone(), *at, *from)),
-                        _ => None,
-                    }) {
+                    if has_planned
+                        && let Some((shadow, chunk, at, from)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
+                            Some(Planned::Fill(shadow, chunk, at, from, ..)) => Some((shadow.clone(), chunk.clone(), *at, *from)),
+                            _ => None,
+                        })
+                    {
                         // The title's bytes there first (the refresh leaves
                         // what the shaders are writing alone); they go up
                         // ahead of the lists.
@@ -15273,38 +15305,40 @@ impl HostList {
                     // bytes closed to this copy's refreshes first (the
                     // refresh leaves them as they are), until this flight
                     // lands.
-                    PLANNED.with(|p| {
-                        if let Some(Planned::Refresh(pieces)) = p.borrow().get(&(step as *const Step as usize)) {
-                            for (source, a, b) in pieces {
-                                if let (Some(from), Some(to)) = (source.offset_in(*a as u64), shadow.offset_in(*a as u64)) {
-                                    {
-                                        let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Declare);
-                                        shadow.closing(*a, b - a);
+                    if has_planned {
+                        PLANNED.with(|p| {
+                            if let Some(Planned::Refresh(pieces)) = p.borrow().get(&(step as *const Step as usize)) {
+                                for (source, a, b) in pieces {
+                                    if let (Some(from), Some(to)) = (source.offset_in(*a as u64), shadow.offset_in(*a as u64)) {
+                                        {
+                                            let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Declare);
+                                            shadow.closing(*a, b - a);
+                                        }
+                                        self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).push((
+                                            shadow.clone(),
+                                            *a,
+                                            b - a,
+                                            source.clone(),
+                                        ));
+                                        CARD_COPIES.with(|c| {
+                                            c.borrow_mut().push(CardCopy {
+                                                src: source.clone(),
+                                                from,
+                                                dst: shadow.clone(),
+                                                to,
+                                                len: (b - a) as u64,
+                                            })
+                                        });
+                                        CARD_ORDER[4].fetch_add((b - a) as u64, Ordering::Relaxed);
                                     }
-                                    self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).push((
-                                        shadow.clone(),
-                                        *a,
-                                        b - a,
-                                        source.clone(),
-                                    ));
-                                    CARD_COPIES.with(|c| {
-                                        c.borrow_mut().push(CardCopy {
-                                            src: source.clone(),
-                                            from,
-                                            dst: shadow.clone(),
-                                            to,
-                                            len: (b - a) as u64,
-                                        })
-                                    });
-                                    CARD_ORDER[4].fetch_add((b - a) as u64, Ordering::Relaxed);
+                                }
+                                CARD_ORDER[3].fetch_add(1, Ordering::Relaxed);
+                                if !shadow.carded() {
+                                    CARD_ORDER[9].fetch_add(1, Ordering::Relaxed);
                                 }
                             }
-                            CARD_ORDER[3].fetch_add(1, Ordering::Relaxed);
-                            if !shadow.carded() {
-                                CARD_ORDER[9].fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
-                    });
+                        });
+                    }
                     batch.add(shadow, *address, *len, *ask);
                     continue;
                 }
@@ -15401,6 +15435,9 @@ struct Batch {
     /// for every refresh of a submission was tens of millions of
     /// comparisons a frame.
     index: FastMap<usize, usize>,
+    /// 1-entry last-hit cache to avoid hashing consecutive refreshes of the same copy.
+    last_key: usize,
+    last_idx: usize,
 }
 
 /// What a batch has gathered for one copy.
@@ -15424,10 +15461,14 @@ impl Batch {
     /// The copy's entry, made if it has none.
     fn entry(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> &mut Gathered {
         let key = std::sync::Arc::as_ptr(shadow) as usize;
+        if self.last_key == key {
+            return &mut self.refreshes[self.last_idx];
+        }
         let at = match self.index.get(&key) {
             Some(&at) => at,
             None => {
-                self.index.insert(key, self.refreshes.len());
+                let idx = self.refreshes.len();
+                self.index.insert(key, idx);
                 self.refreshes.push(Gathered {
                     shadow: shadow.clone(),
                     from: usize::MAX,
@@ -15438,9 +15479,11 @@ impl Batch {
                     #[cfg(feature = "diagnostics")]
                     exact_members: Vec::new(),
                 });
-                self.refreshes.len() - 1
+                idx
             }
         };
+        self.last_key = key;
+        self.last_idx = at;
         &mut self.refreshes[at]
     }
 
@@ -15480,16 +15523,17 @@ impl Batch {
         let Some(at) = self.index.remove(&(std::sync::Arc::as_ptr(shadow) as usize)) else {
             return;
         };
+        self.last_key = 0;
         let gathered = self.refreshes.swap_remove(at);
         // The last entry took its place.
         if let Some(moved) = self.refreshes.get(at) {
             self.index.insert(std::sync::Arc::as_ptr(&moved.shadow) as usize, at);
         }
-        Self::update(gathered);
+        Self::update(&gathered);
     }
 
     /// Brings what was gathered for a copy up to date, timed.
-    fn update(gathered: Gathered) {
+    fn update(gathered: &Gathered) {
         let Gathered { shadow, from, to, .. } = &gathered;
         // (Plain refreshes there were: `from` is their lowest address.)
         if from <= to {
@@ -15540,6 +15584,10 @@ impl Batch {
     fn flush(&mut self) {
         let _zone = larp_tracy::zone!("flush: refreshes");
         self.index.clear();
+        self.last_key = 0;
+        if self.refreshes.is_empty() {
+            return;
+        }
         let _phase = crate::vmcalls::enter(if self.refreshes.len() >= WIDE_FROM {
             crate::vmcalls::Phase::RefreshWide
         } else {
@@ -15560,47 +15608,51 @@ impl Batch {
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         if self.refreshes.len() >= WIDE_FROM {
-            // Each copy on its own, several at a time: a copy's refresh
-            // writes that copy and reads title memory, nothing of another's.
-            // The time counted is the time it took, not the threads' sum.
+            // Each copy on its own, several at a time, using zero-alloc
+            // lock-free slice claiming (`crate::shadow::wide_slice`).
             let started = std::time::Instant::now();
             let before = PREPARING[0].load(Ordering::Relaxed);
-            // Diagnostics ([`WIDE_REFRESH`]): each job's time, the longest,
-            // and the submitting thread's own share.
-            let me = std::thread::current().id();
-            let times = std::sync::Arc::new([const { std::sync::atomic::AtomicU64::new(0) }; 3]);
             let n = self.refreshes.len() as u64;
-            let jobs: Vec<Box<dyn FnOnce() + Send>> = self
-                .refreshes
-                .drain(..)
-                .map(|gathered| {
-                    let times = times.clone();
-                    Box::new(move || {
-                        let at = std::time::Instant::now();
-                        Self::update(gathered);
-                        let us = at.elapsed().as_micros() as u64;
-                        times[0].fetch_add(us, Ordering::Relaxed);
-                        times[1].fetch_max(us, Ordering::Relaxed);
-                        if std::thread::current().id() == me {
-                            times[2].fetch_add(us, Ordering::Relaxed);
-                        }
-                    }) as Box<dyn FnOnce() + Send>
-                })
-                .collect();
-            crate::shadow::wide_run(jobs);
-            let wall = started.elapsed().as_micros() as u64;
-            for (i, v) in [1, wall, n, times[0].load(Ordering::Relaxed), times[1].load(Ordering::Relaxed), times[2].load(Ordering::Relaxed)]
-                .into_iter()
-                .enumerate()
+            #[cfg(feature = "diagnostics")]
             {
-                WIDE_REFRESH[i].fetch_add(v, Ordering::Relaxed);
+                let me = std::thread::current().id();
+                let times = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+                crate::shadow::wide_slice(&self.refreshes, |gathered| {
+                    let at = std::time::Instant::now();
+                    Self::update(gathered);
+                    let us = at.elapsed().as_micros() as u64;
+                    times[0].fetch_add(us, Ordering::Relaxed);
+                    times[1].fetch_max(us, Ordering::Relaxed);
+                    if std::thread::current().id() == me {
+                        times[2].fetch_add(us, Ordering::Relaxed);
+                    }
+                });
+                let wall = started.elapsed().as_micros() as u64;
+                for (i, v) in [1, wall, n, times[0].load(Ordering::Relaxed), times[1].load(Ordering::Relaxed), times[2].load(Ordering::Relaxed)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    WIDE_REFRESH[i].fetch_add(v, Ordering::Relaxed);
+                }
             }
+            #[cfg(not(feature = "diagnostics"))]
+            {
+                crate::shadow::wide_slice(&self.refreshes, |gathered| {
+                    Self::update(gathered);
+                });
+                let wall = started.elapsed().as_micros() as u64;
+                WIDE_REFRESH[0].fetch_add(1, Ordering::Relaxed);
+                WIDE_REFRESH[1].fetch_add(wall, Ordering::Relaxed);
+                WIDE_REFRESH[2].fetch_add(n, Ordering::Relaxed);
+            }
+            self.refreshes.clear();
             let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
             PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
         } else {
-            for gathered in self.refreshes.drain(..) {
+            for gathered in &self.refreshes {
                 Self::update(gathered);
             }
+            self.refreshes.clear();
         }
         if ahead {
             crate::watch::ask_ahead_done();
@@ -21235,6 +21287,7 @@ pub(crate) mod pix_test_support {
             away: Mutex::default(),
             has_away: std::sync::atomic::AtomicBool::new(false),
             has_barrier: std::sync::atomic::AtomicBool::new(false),
+            has_gpu_write: std::sync::atomic::AtomicBool::new(false),
             title: false,
             dirty: std::sync::atomic::AtomicBool::new(false),
             twins: Mutex::default(),
