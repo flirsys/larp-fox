@@ -8696,8 +8696,8 @@ impl PreludeSends {
     }
 
     fn finish_mips(&mut self) {
-        for handle in self.mips_sent.drain(..) {
-            crate::mips::sent(handle);
+        if !self.mips_sent.is_empty() {
+            crate::mips::sent(self.mips_sent.drain(..));
         }
     }
 
@@ -10223,20 +10223,21 @@ impl Host {
         for s in &seen {
             s.hosted.drained();
         }
-        for (handle, hosted) in &shows {
+        for (_, hosted) in &shows {
             hosted.set_sent(number);
-            // One exchanged with no drain's copies behind it waited behind
-            // the handle's entry: it is the entry from here on, before the
-            // handle's slots are made again below.
-            crate::texevents::handle_sent(*handle, hosted);
-            // A loaded handle's upload is on the queue ahead of anything
-            // sent from here on (`crate::mips::level_image`). When coalesced,
-            // notify once `ExecuteCommandLists` has submitted the batch.
-            if needs_list && let Some(batch) = coalesce.as_deref_mut() {
-                batch.mips_sent.push(*handle);
-            } else {
-                crate::mips::sent(*handle);
-            }
+        }
+        // One exchanged with no drain's copies behind it waited behind the
+        // handle's entry: it is the entry from here on, before the handle's
+        // slots are made again below. (Each lock taken once for them all:
+        // the title's threads and the storage workers take them too.)
+        crate::texevents::handles_sent(&shows);
+        // A loaded handle's upload is on the queue ahead of anything sent
+        // from here on (`crate::mips::level_image`). When coalesced, notify
+        // once `ExecuteCommandLists` has submitted the batch.
+        if needs_list && let Some(batch) = coalesce.as_deref_mut() {
+            batch.mips_sent.extend(shows.iter().map(|(handle, _)| *handle));
+        } else {
+            crate::mips::sent(shows.iter().map(|(handle, _)| *handle));
         }
         // Until this submission has finished (it is counted started).
         crate::texevents::sent_uploads(number, &arenas);
