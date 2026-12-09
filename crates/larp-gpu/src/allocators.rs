@@ -25,6 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::Interface;
 
 /// The kinds of allocator: for direct lists (both host queues run them,
 /// `crate::queues::COMPUTE_TYPE`) and for the copy queue's.
@@ -104,43 +105,111 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 
 /// Steady-state idle allocator caps by kind (`DIRECT`, `COPY`) and idle age limit.
 const IDLE_CAP: [usize; 2] = [24, 8];
+const PREOPEN_CAP: [usize; 2] = [48, 24];
 const IDLE_MAX_MS: u64 = 30_000;
+
+/// A helper command list paired with its dedicated command allocator, already
+/// reset and open for recording off the submit thread so helper sends
+/// (`copyback::behind`, `mips_send`, `texture_drain`, `copy_send`) never block
+/// the submit thread inside `ID3D12GraphicsCommandList::Reset`.
+///
+/// Field order guarantees `list7` and `list` drop strictly before `allocator`.
+pub(crate) struct PreOpened {
+    pub(crate) list7: Option<ID3D12GraphicsCommandList7>,
+    pub(crate) list: ID3D12GraphicsCommandList,
+    allocator: ID3D12CommandAllocator,
+    kind: usize,
+    last_used_ms: u64,
+}
+
+// SAFETY: uniquely owned (never shared across threads concurrently).
+unsafe impl Send for PreOpened {}
 
 /// Allocators reset, with no list recorded from them, by kind.
 static FREE: Mutex<[Vec<Arc<Pooled>>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
 
-/// Allocators waiting for `ID3D12CommandAllocator::Reset()` on the background
-/// reset worker so `Lease::drop` and frame rollovers never stall the submit
-/// thread on D3D12 kernel/driver allocator resets.
+/// Pre-opened helper command lists ready for O(1) checkout by the submit thread.
+static READY_OPEN: Mutex<[Vec<PreOpened>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
+
+/// Closed helper lists still executing on the GPU until `FINISHED >= number`.
+static INFLIGHT_OPEN: Mutex<Vec<(u64, PreOpened)>> = Mutex::new(Vec::new());
+static INFLIGHT_OPEN_ANY: AtomicBool = AtomicBool::new(false);
+
+struct ResetPending {
+    allocs: [Vec<Arc<Pooled>>; 2],
+    reopen: [Vec<PreOpened>; 2],
+}
+
+/// Background reset queue for both `Pooled` allocators and `PreOpened` helper
+/// lists so `ID3D12CommandAllocator::Reset` + `ID3D12GraphicsCommandList::Reset`
+/// run off the submit thread.
 struct ResetQueue {
-    pending: Mutex<[Vec<Arc<Pooled>>; 2]>,
+    pending: Mutex<ResetPending>,
     ready: Condvar,
 }
 
 static RESET_QUEUE: ResetQueue = ResetQueue {
-    pending: Mutex::new([Vec::new(), Vec::new()]),
+    pending: Mutex::new(ResetPending {
+        allocs: [Vec::new(), Vec::new()],
+        reopen: [Vec::new(), Vec::new()],
+    }),
     ready: Condvar::new(),
 };
 
 static RESET_WORKER: OnceLock<bool> = OnceLock::new();
+
+fn reopen_pair(item: &mut PreOpened) -> windows::core::Result<()> {
+    // SAFETY: GPU execution finished (`n <= FINISHED`) and `item` is uniquely owned.
+    unsafe {
+        item.allocator.Reset()?;
+        item.list.Reset(&item.allocator, None)?;
+    }
+    COUNTS[RESET].fetch_add(1, Relaxed);
+    item.last_used_ms = crate::host::now_ms();
+    Ok(())
+}
 
 fn ensure_reset_worker() -> bool {
     *RESET_WORKER.get_or_init(|| {
         std::thread::Builder::new()
             .name("larp-alloc-reset".into())
             .spawn(|| {
-                let mut batch: Vec<Arc<Pooled>> = Vec::with_capacity(8);
+                #[cfg(windows)]
+                // SAFETY: pseudo-handle for current worker thread; stay ahead of background I/O.
+                unsafe {
+                    windows_sys::Win32::System::Threading::SetThreadPriority(
+                        windows_sys::Win32::System::Threading::GetCurrentThread(),
+                        windows_sys::Win32::System::Threading::THREAD_PRIORITY_ABOVE_NORMAL,
+                    );
+                }
+                let mut alloc_batch: Vec<Arc<Pooled>> = Vec::with_capacity(8);
+                let mut open_batch: Vec<PreOpened> = Vec::with_capacity(16);
                 loop {
                     {
                         let mut q = RESET_QUEUE.pending.lock().unwrap_or_else(|e| e.into_inner());
-                        while q[DIRECT].is_empty() && q[COPY].is_empty() {
+                        while q.allocs[DIRECT].is_empty()
+                            && q.allocs[COPY].is_empty()
+                            && q.reopen[DIRECT].is_empty()
+                            && q.reopen[COPY].is_empty()
+                        {
                             q = RESET_QUEUE.ready.wait(q).unwrap_or_else(|e| e.into_inner());
                         }
-                        batch.append(&mut q[DIRECT]);
-                        batch.append(&mut q[COPY]);
+                        alloc_batch.append(&mut q.allocs[DIRECT]);
+                        alloc_batch.append(&mut q.allocs[COPY]);
+                        open_batch.append(&mut q.reopen[DIRECT]);
+                        open_batch.append(&mut q.reopen[COPY]);
                     }
-                    for pooled in batch.drain(..) {
+                    for pooled in alloc_batch.drain(..) {
                         free(pooled);
+                    }
+                    for mut item in open_batch.drain(..) {
+                        if reopen_pair(&mut item).is_ok() {
+                            let kind = item.kind;
+                            let mut ready = READY_OPEN.lock().unwrap_or_else(|e| e.into_inner());
+                            if ready[kind].len() < PREOPEN_CAP[kind] {
+                                ready[kind].push(item);
+                            }
+                        }
                     }
                 }
             })
@@ -158,9 +227,103 @@ fn enqueue_free(pooled: Arc<Pooled>) {
     let kind = pooled.kind;
     {
         let mut q = RESET_QUEUE.pending.lock().unwrap_or_else(|e| e.into_inner());
-        q[kind].push(pooled);
+        q.allocs[kind].push(pooled);
     }
     RESET_QUEUE.ready.notify_one();
+}
+
+/// Checks out an already-open helper command list of `kind` (`DIRECT` or `COPY`)
+/// in O(1) without calling `ID3D12GraphicsCommandList::Reset` on the submit
+/// thread when the background pool is warm.
+pub(crate) fn take_open(kind: usize, device: &ID3D12Device) -> windows::core::Result<PreOpened> {
+    if let Some(item) = READY_OPEN.lock().unwrap_or_else(|e| e.into_inner())[kind].pop() {
+        COUNTS[LISTS].fetch_add(1, Relaxed);
+        return Ok(item);
+    }
+    if let Some(mut item) = RESET_QUEUE.pending.lock().unwrap_or_else(|e| e.into_inner()).reopen[kind].pop() {
+        if reopen_pair(&mut item).is_ok() {
+            COUNTS[LISTS].fetch_add(1, Relaxed);
+            return Ok(item);
+        }
+    }
+    // Cold fallback: allocate a fresh open pair on `device`.
+    crate::made::at(if kind == COPY { "copy preopened list" } else { "preopened list" }, 0);
+    // SAFETY: plain object creation.
+    let (allocator, list): (ID3D12CommandAllocator, ID3D12GraphicsCommandList) = unsafe {
+        let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(KINDS[kind])?;
+        let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, KINDS[kind], &allocator, None)?;
+        (allocator, list)
+    };
+    let list7 = list.cast::<ID3D12GraphicsCommandList7>().ok();
+    COUNTS[LISTS].fetch_add(1, Relaxed);
+    Ok(PreOpened { list7, list, allocator, kind, last_used_ms: crate::host::now_ms() })
+}
+
+/// Retires a closed [`PreOpened`] helper list behind submission `number`.
+pub(crate) fn retire_open(number: u64, mut item: PreOpened) {
+    if crate::host::finished() >= number {
+        if ensure_reset_worker() {
+            let kind = item.kind;
+            RESET_QUEUE.pending.lock().unwrap_or_else(|e| e.into_inner()).reopen[kind].push(item);
+            RESET_QUEUE.ready.notify_one();
+        } else if reopen_pair(&mut item).is_ok() {
+            let kind = item.kind;
+            let mut ready = READY_OPEN.lock().unwrap_or_else(|e| e.into_inner());
+            if ready[kind].len() < PREOPEN_CAP[kind] {
+                ready[kind].push(item);
+            }
+        }
+        return;
+    }
+    let mut inflight = INFLIGHT_OPEN.lock().unwrap_or_else(|e| e.into_inner());
+    inflight.push((number, item));
+    INFLIGHT_OPEN_ANY.store(true, Relaxed);
+}
+
+/// Moves every retired [`PreOpened`] helper list whose submission `<= finished`
+/// onto the background reset worker so it is reset and re-opened before the
+/// submit thread next needs it.
+pub(crate) fn reap_open(finished: u64) {
+    if !INFLIGHT_OPEN_ANY.load(Relaxed) {
+        return;
+    }
+    let mut done: Vec<PreOpened> = Vec::new();
+    {
+        let mut inflight = INFLIGHT_OPEN.lock().unwrap_or_else(|e| e.into_inner());
+        let mut i = 0;
+        while i < inflight.len() {
+            if inflight[i].0 <= finished {
+                done.push(inflight.swap_remove(i).1);
+            } else {
+                i += 1;
+            }
+        }
+        if inflight.is_empty() {
+            INFLIGHT_OPEN_ANY.store(false, Relaxed);
+        }
+    }
+    if done.is_empty() {
+        return;
+    }
+    if ensure_reset_worker() {
+        {
+            let mut q = RESET_QUEUE.pending.lock().unwrap_or_else(|e| e.into_inner());
+            for item in done {
+                q.reopen[item.kind].push(item);
+            }
+        }
+        RESET_QUEUE.ready.notify_one();
+    } else {
+        for mut item in done {
+            if reopen_pair(&mut item).is_ok() {
+                let kind = item.kind;
+                let mut ready = READY_OPEN.lock().unwrap_or_else(|e| e.into_inner());
+                if ready[kind].len() < PREOPEN_CAP[kind] {
+                    ready[kind].push(item);
+                }
+            }
+        }
+    }
 }
 
 /// Resets an allocator no lease and no thread holds and keeps it for reuse.
@@ -211,7 +374,7 @@ fn trim_kind<T>(
     }
 }
 
-/// Drops excess or long-idle allocators from [`FREE`] outside the pool lock.
+/// Drops excess or long-idle allocators from [`FREE`] and [`READY_OPEN`] outside the pool locks.
 pub(crate) fn trim_idle(now_ms: u64) {
     let mut dropped = Vec::new();
     {
@@ -228,6 +391,21 @@ pub(crate) fn trim_idle(now_ms: u64) {
         }
     }
     drop(dropped);
+    let mut dropped_open = Vec::new();
+    {
+        let mut ready = READY_OPEN.lock().unwrap_or_else(|e| e.into_inner());
+        for (kind, pool) in ready.iter_mut().enumerate() {
+            trim_kind(
+                pool,
+                PREOPEN_CAP[kind],
+                now_ms,
+                IDLE_MAX_MS,
+                |p| p.last_used_ms,
+                &mut dropped_open,
+            );
+        }
+    }
+    drop(dropped_open);
 }
 
 /// A thread's allocators for the frame, by kind.
@@ -409,8 +587,8 @@ mod tests {
         }
         {
             let mut q = RESET_QUEUE.pending.lock().unwrap_or_else(|e| e.into_inner());
-            q[DIRECT].clear();
-            q[COPY].clear();
+            q.allocs[DIRECT].clear();
+            q.allocs[COPY].clear();
         }
 
         // Enqueue via background worker and verify it lands in FREE.
@@ -429,7 +607,7 @@ mod tests {
         // Push directly into pending queue (without waking worker) and confirm take() reclaims it synchronously.
         {
             let mut q = RESET_QUEUE.pending.lock().unwrap_or_else(|e| e.into_inner());
-            q[COPY].push(mock_pooled(COPY, Arc::clone(&dropped)));
+            q.allocs[COPY].push(mock_pooled(COPY, Arc::clone(&dropped)));
         }
         let reclaimed = take(COPY, true).expect("take() should reclaim pending allocator");
         drop(reclaimed);
@@ -523,7 +701,7 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
     let kept = FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].pop().or_else(|| {
         // Reclaim an allocator already queued for background reset before
         // creating a new D3D12 allocator so steady-state pool size never grows.
-        let pending = RESET_QUEUE.pending.lock().unwrap_or_else(|e| e.into_inner())[kind].pop()?;
+        let pending = RESET_QUEUE.pending.lock().unwrap_or_else(|e| e.into_inner()).allocs[kind].pop()?;
         reset_allocator(&pending);
         Some(pending)
     });

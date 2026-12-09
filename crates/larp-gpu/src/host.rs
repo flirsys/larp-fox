@@ -675,44 +675,23 @@ pub(crate) fn submissions() -> (u64, u64) {
     (STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire))
 }
 
-/// A list of ours sent ahead of a submission, open, and the lease of the
-/// allocator it records from (`crate::allocators`).
-type Small = (crate::allocators::Lease, ID3D12GraphicsCommandList);
-
-/// The graphics queue's lists of the layer's sends ([`Host::small_list`]:
-/// readback objects' bytes up to their copies, [`Host::small_send`]; the
-/// texture events' uploads; title lists' waits
-/// recorded anew), each with the submission it went in, the lease of the
-/// allocator it was recorded from and the copies it names, held until that
-/// submission has finished ([`FINISHED`]); then the lease goes back and the
-/// list is used again.
-type SmallList = (
-    u64,
-    Option<crate::allocators::Lease>,
-    ID3D12GraphicsCommandList,
-    Vec<std::sync::Arc<crate::shadow::Shadow>>,
-);
-static SMALL_LISTS: Mutex<Vec<SmallList>> = Mutex::new(Vec::new());
-
-/// The copy queue's lists ([`Host::copy_send`]), each with the submission
-/// it went ahead of and the lease of the allocator it was recorded from:
-/// given back, and the list used again, once that submission has finished
-/// ([`FINISHED`]), which its queue ran behind the list's copies.
-type CopyList = (u64, Option<crate::allocators::Lease>, ID3D12GraphicsCommandList);
-static COPY_LISTS: Mutex<Vec<CopyList>> = Mutex::new(Vec::new());
+/// A pre-opened helper list of ours sent ahead of a submission (`crate::allocators::PreOpened`).
+type Small = (crate::allocators::PreOpened, ID3D12GraphicsCommandList);
 
 /// Keeps `small`, closed and sent ahead of submission `number`, with the
-/// copies it names ([`SMALL_LISTS`]).
-fn keep_small(number: u64, (lease, list): Small, held: Vec<std::sync::Arc<crate::shadow::Shadow>>) {
-    lease.closed();
-    SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push((number, Some(lease), list, held));
+/// copies it names retired onto the background reaper/reset workers.
+fn keep_small(number: u64, (pre, list): Small, held: Vec<std::sync::Arc<crate::shadow::Shadow>>) {
+    drop(list);
+    crate::allocators::retire_open(number, pre);
+    if !held.is_empty() {
+        retire_release(0, held);
+    }
 }
 
-/// Keeps `copy`, closed and sent ahead of submission `number` on the copy
-/// queue ([`COPY_LISTS`]).
-fn keep_copy(number: u64, (lease, list): Small) {
-    lease.closed();
-    COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push((number, Some(lease), list));
+/// Keeps `copy`, closed and sent ahead of submission `number` on the copy queue.
+fn keep_copy(number: u64, (pre, list): Small) {
+    drop(list);
+    crate::allocators::retire_open(number, pre);
 }
 
 /// Copies were sent to the copy queue ([`Host::copy_send`]) that its fence
@@ -2574,16 +2553,27 @@ static CARD_CLOCK_WATCHED: [std::sync::atomic::AtomicBool; 2] =
 /// frame's time. Returns the card's busy share by this count, in percent;
 /// `None`, with no line, while the clock's threads do not watch both queues
 /// ([`CARD_CLOCK_WATCHED`]).
+/// 5-second accumulator for `card_clock` (`[idle, behind, stood, both, gfx, cmp]` us),
+/// logged once per 5-second frame report beside `prep stages`.
+static CARD_CLOCK_5S: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
 fn card_clock_line(frames: f64, ms: f64) -> Option<f64> {
-    let [idle, behind, stood, both, graphics, compute] =
-        CARD_CLOCK_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+    let raw = CARD_CLOCK_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    for i in 0..6 {
+        CARD_CLOCK_5S[i].fetch_add(raw[i], Ordering::Relaxed);
+    }
+    let [idle, behind, stood, both, graphics, compute] = raw.map(|v| v as f64 / 1000.0 / frames);
     if !CARD_CLOCK_WATCHED.iter().all(|w| w.load(Ordering::Relaxed)) {
         return None;
     }
     let busy = if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 };
-    let title_idle = (idle - behind).max(0.0);
-    tracing::info!(
-        "  card clock (ms/frame): idle={idle:.1} (behind_us={behind:.1} title={title_idle:.1}) stood={stood:.1} both={both:.1} wait[gfx={graphics:.1} cmp={compute:.1}] ({busy:.0}% busy)"
+    tracing::debug!(
+        "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
+         {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest while the title \
+         had not submitted; the submitting thread stood waiting for the card {stood:.1} ms; both host queues had \
+         something of ours to run, neither standing at a wait for the other, {both:.1} ms; standing at a wait for \
+         the other queue: the graphics queue {graphics:.1} ms, the compute queue {compute:.1} ms",
+        busy
     );
     Some(busy)
 }
@@ -4053,15 +4043,10 @@ pub(crate) struct HostList {
     /// card ([`fill_late`]), made when the list first has such fills:
     /// most lists never have one.
     prelude: OnceLock<Option<ID3D12GraphicsCommandList>>,
-    /// For `crate::copyback`: the list that runs behind the submission
-    /// this list ends, copying the textures read through readback buffers
-    /// that it wrote, made when it is first needed (with cached `list7`).
-    behind: OnceLock<Option<(ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7)>>,
-    /// The leases of the allocators the list, its prelude and its list
-    /// behind were last recorded from ([`LEASE_LIST`], [`LEASE_PRELUDE`],
-    /// [`LEASE_BEHIND`]), held until that recording is done with: the list
-    /// is opened again, given back ([`HostList::release`]) or dropped. The
-    /// list's is `None` once given back: it holds nothing to run then.
+    /// The leases of the allocators the list and its prelude were last
+    /// recorded from ([`LEASE_LIST`], [`LEASE_PRELUDE`]), held until that
+    /// recording is done with: the list is opened again, given back
+    /// ([`HostList::release`]) or dropped.
     leases: Mutex<[Option<crate::allocators::Lease>; 3]>,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: Mutex<std::collections::BTreeSet<String>>,
@@ -4135,7 +4120,6 @@ type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 /// The places in [`HostList::leases`].
 const LEASE_LIST: usize = 0;
 const LEASE_PRELUDE: usize = 1;
-const LEASE_BEHIND: usize = 2;
 
 /// Timestamps per list (diagnostics); commands past them are not timed.
 #[cfg(feature = "diagnostics")]
@@ -8932,7 +8916,6 @@ impl Host {
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
                 prelude,
-                behind: OnceLock::new(),
                 leases: Mutex::new([lease, None, None]),
                 pipelines: Mutex::default(),
                 budget: Mutex::default(),
@@ -8999,47 +8982,52 @@ impl Host {
         Some(clock)
     }
 
-    /// A list for the sends ahead of a submission ([`Host::small_send`]
-    /// and the others), open on one of this thread's allocators: one whose
-    /// submission has finished, or a new one. [`keep_small`] keeps it once
-    /// it is closed and sent.
+    /// Checks out a pre-opened `DIRECT` helper command list from the background
+    /// reset pool in O(1) (no `list.Reset()` on the submit thread when warm).
     fn small_list(&self) -> Option<Small> {
-        let finished = FINISHED.load(Ordering::Acquire);
-        let mut dropped_leases = Vec::new();
-        let mut dropped_held = Vec::new();
-        let kept = {
-            let mut pool = SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner());
-            // Those whose submission has finished give their allocators back
-            // and drop held shadows outside `SMALL_LISTS`.
-            for (_, lease, _, held) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
-                if let Some(l) = lease.take() {
-                    dropped_leases.push(l);
-                }
-                if !held.is_empty() {
-                    if dropped_held.is_empty() {
-                        dropped_held = std::mem::take(held);
-                    } else {
-                        dropped_held.append(held);
-                    }
-                }
+        match crate::submitzones::host(|| crate::allocators::take_open(crate::allocators::DIRECT, &self.device)) {
+            Ok(pre) => {
+                let list = pre.list.clone();
+                Some((pre, list))
             }
-            pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2)
-        };
-        if !dropped_held.is_empty() {
-            reap_now(0, dropped_held);
-        }
-        drop(dropped_leases);
-        let list = match kept {
-            Some(list) => list,
-            None => self.closed_list(crate::allocators::DIRECT)?,
-        };
-        match crate::submitzones::host(|| crate::allocators::open(crate::allocators::DIRECT, &list)) {
-            Ok(lease) => Some((lease, list)),
             Err(e) => {
                 tracing::warn!(error = %e, "submissions: a list sent ahead of one did not open");
                 None
             }
         }
+    }
+
+    /// For `crate::copyback`: records the list that runs behind submission
+    /// `number` onto a pre-opened `DIRECT` helper list (eliminating per-call
+    /// `list.Reset()` overhead on the submit thread) and returns it closed.
+    pub(crate) fn record_behind(
+        &self,
+        number: u64,
+        record: impl FnOnce(&ID3D12GraphicsCommandList, &ID3D12GraphicsCommandList7),
+    ) -> Option<ID3D12CommandList> {
+        let t0 = std::time::Instant::now();
+        let pre = crate::submitzones::host(|| crate::allocators::take_open(crate::allocators::DIRECT, &self.device)).ok()?;
+        let t1 = std::time::Instant::now();
+        BEHIND_SUB_US[1].fetch_add((t1 - t0).as_micros() as u64, Ordering::Relaxed);
+        let list7 = pre.list7.as_ref()?;
+        // SAFETY: pre-opened list; caller records commands on live objects.
+        let recorded = unsafe {
+            crate::cardzones::layer(&pre.list, false, "layer: copies back behind the lists");
+            record(&pre.list, list7);
+            crate::cardzones::layer_close(&pre.list);
+            let t2 = std::time::Instant::now();
+            BEHIND_SUB_US[2].fetch_add((t2 - t1).as_micros() as u64, Ordering::Relaxed);
+            let res = pre.list.Close();
+            BEHIND_SUB_US[3].fetch_add(t2.elapsed().as_micros() as u64, Ordering::Relaxed);
+            BEHIND_SUB_US[0].fetch_add(1, Ordering::Relaxed);
+            res
+        };
+        if let Err(e) = recorded {
+            fail(format_args!("a host list of texture copies back did not record ({e})"));
+        }
+        let out = pre.list.cast().ok();
+        crate::allocators::retire_open(number, pre);
+        out
     }
 
     /// A list of ours with the title's wait for earlier work as
@@ -9389,30 +9377,14 @@ impl Host {
         keep_small(number, (lease, list), held);
     }
 
-    /// A list of the copy queue's for [`Host::copy_send`], open on one of
-    /// this thread's copy allocators: one whose submission has finished, or
-    /// a new one. [`keep_copy`] keeps it once it is closed and sent.
+    /// Checks out a pre-opened `COPY` helper command list from the background
+    /// reset pool in O(1) (no `list.Reset()` on the submit thread when warm).
     fn copy_list(&self) -> Option<Small> {
-        let finished = FINISHED.load(Ordering::Acquire);
-        let mut dropped_leases = Vec::new();
-        let kept = {
-            let mut pool = COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner());
-            // Those whose submission has finished give their allocators back
-            // (dropped outside COPY_LISTS so allocator.Reset() does not hold the lock).
-            for (_, lease, _) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
-                if let Some(l) = lease.take() {
-                    dropped_leases.push(l);
-                }
+        match crate::submitzones::host(|| crate::allocators::take_open(crate::allocators::COPY, &self.device)) {
+            Ok(pre) => {
+                let list = pre.list.clone();
+                Some((pre, list))
             }
-            pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2)
-        };
-        drop(dropped_leases);
-        let list = match kept {
-            Some(list) => list,
-            None => self.closed_list(crate::allocators::COPY)?,
-        };
-        match crate::submitzones::host(|| crate::allocators::open(crate::allocators::COPY, &list)) {
-            Ok(lease) => Some((lease, list)),
             Err(e) => {
                 tracing::warn!(error = %e, "copy queue: no list");
                 None
@@ -11606,6 +11578,7 @@ impl Host {
         if last > 0 {
             FINISHED.store(last, Ordering::SeqCst);
             presents_landed(last);
+            crate::allocators::reap_open(last);
         }
         self.log_messages();
         {
@@ -13323,6 +13296,7 @@ impl Host {
         let _ = &firsts;
         crate::cardzones::layers_unread();
         FINISHED.store(this_submission, Ordering::SeqCst);
+        crate::allocators::reap_open(this_submission);
         let gpu = prepared.elapsed();
         SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
@@ -14911,46 +14885,6 @@ impl HostList {
         for (&k, c) in &d.wrote {
             f(k, c);
         }
-    }
-
-    /// For `crate::copyback`: records the list that runs behind the
-    /// submission this list ends (`record` fills it) and returns it closed.
-    /// As for the prelude, the list is not executing: a host list is
-    /// submitted again only once its last submission has run.
-    pub(crate) fn record_behind(
-        &self,
-        record: impl FnOnce(&ID3D12GraphicsCommandList, &ID3D12GraphicsCommandList7),
-    ) -> Option<ID3D12CommandList> {
-        let (list, list7) = self
-            .behind
-            .get_or_init(|| {
-                let list = host().and_then(|h| h.prelude_list())?;
-                let list7 = list.cast::<ID3D12GraphicsCommandList7>().ok()?;
-                Some((list, list7))
-            })
-            .as_ref()?;
-        let t0 = std::time::Instant::now();
-        // SAFETY: as above; the caller records commands on live objects.
-        let recorded = unsafe {
-            self.open_side(LEASE_BEHIND, list).and_then(|()| {
-                let t1 = std::time::Instant::now();
-                BEHIND_SUB_US[1].fetch_add((t1 - t0).as_micros() as u64, Ordering::Relaxed);
-                crate::cardzones::layer(list, false, "layer: copies back behind the lists");
-                record(list, list7);
-                crate::cardzones::layer_close(list);
-                let t2 = std::time::Instant::now();
-                BEHIND_SUB_US[2].fetch_add((t2 - t1).as_micros() as u64, Ordering::Relaxed);
-                let res = list.Close();
-                BEHIND_SUB_US[3].fetch_add(t2.elapsed().as_micros() as u64, Ordering::Relaxed);
-                BEHIND_SUB_US[0].fetch_add(1, Ordering::Relaxed);
-                res
-            })
-        };
-        if let Err(e) = recorded {
-            fail(format_args!("a host list of texture copies back did not record ({e})"));
-        }
-        self.closed_side(LEASE_BEHIND);
-        list.cast().ok()
     }
 
     /// For `crate::copyback`: copies into textures' readback buffers
@@ -17242,6 +17176,7 @@ impl Meter {
             let bk_raw = crate::copyback::take_sub_us();
             let ms_raw = [0, 1, 2, 3].map(|i| MIPS_SUB_US[i].swap(0, Ordering::Relaxed));
             let bh_raw = [0, 1, 2, 3].map(|i| BEHIND_SUB_US[i].swap(0, Ordering::Relaxed));
+            let cc_raw = CARD_CLOCK_5S.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
             if ps_raw.iter().any(|&v| v > 0) {
                 let lf = line_frames.max(1.0);
                 let denom = 1000.0 * lf;
@@ -17257,6 +17192,13 @@ impl Meter {
                 let bh_o = bh_raw[1] as f64 / denom;
                 let bh_r = bh_raw[2] as f64 / denom;
                 let bh_c = bh_raw[3] as f64 / denom;
+                if CARD_CLOCK_WATCHED.iter().all(|w| w.load(Ordering::Relaxed)) {
+                    let [ci, cb, cs_s, cboth, cg, cc] = cc_raw.map(|v| v as f64 / denom);
+                    let ct = (ci - cb).max(0.0);
+                    tracing::info!(
+                        "  card clock (ms/frame): idle={ci:.1} (behind_us={cb:.1} title={ct:.1}) stood={cs_s:.1} both={cboth:.1} wait[gfx={cg:.1} cmp={cc:.1}]"
+                    );
+                }
                 tracing::info!(
                     "  prep stages (ms/frame): ask={:.2} steps={:.2} (def={:.2} prel={:.2} back={:.2}[w={:.2} c={:.2} r={:.2} (n={:.1} o={:.2} rec={:.2} cl={:.2})]) flush={:.2} snap={:.2} tex={:.2} small={:.2} sparse={:.2} card={:.2} | tex[mips={:.2} (take={:.2} tex={:.2} rec={:.2} rem={:.2}) take={:.2} drain={:.2} due={:.2} linger={:.2}] | small[sent_obj={:.2} take_heap={:.2} copy_send={:.2} readback={:.2} sig={:.2}] | copy[in={:.0} out={:.0} (h={:.0} o={:.0} t={:.0} p={:.0}) lists={:.1} prep={:.2} open={:.2} rec={:.2} exec={:.2} retire={:.2}]",
                     ps[0], ps[1], st[0], st[1], st[2], bk[0], bk[1], bk[2], bh_n, bh_o, bh_r, bh_c, ps[2], ps[3], ps[4], ps[5], ps[6], ps[7],
@@ -21815,7 +21757,6 @@ pub(crate) mod pix_test_support {
             uses_changed: std::sync::atomic::AtomicU64::new(0),
             texture_writes: std::sync::atomic::AtomicU64::new(0),
             prelude: OnceLock::new(),
-            behind: OnceLock::new(),
             leases: Mutex::new([None, None, None]),
             pipelines: Mutex::default(),
             budget: Mutex::default(),

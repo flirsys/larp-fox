@@ -275,7 +275,7 @@ pub(crate) fn behind(
             to.extend(there);
             from.extend(back);
         }
-        let list = last.record_behind(|list, list7| {
+        let list = host.record_behind(number, |list, list7| {
             // The textures are live (the runs and the work hold them).
             crate::barriers::record_textures_7(list7, to);
             buffers::record(list, &kept);
