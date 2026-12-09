@@ -378,6 +378,18 @@ enum Why {
     NoHeap,
 }
 
+/// WDDM residency priority for alias-pool heap `heap_index`: Tier-2 unified
+/// heaps (`one_heap`) and Tier-1 RT/DS heaps (`heap_index == 0`) hold active
+/// render targets and depth buffers (`Critical`), while Tier-1 non-RT/DS
+/// texture and buffer heaps hold per-pass UAV/scratch resources (`Elevated`).
+fn heap_residency_priority(one_heap: bool, heap_index: usize) -> crate::residency::Priority {
+    if one_heap || heap_index == 0 {
+        crate::residency::Priority::Critical
+    } else {
+        crate::residency::Priority::Elevated
+    }
+}
+
 /// Which heap a resource of `desc` goes in on a host whose heaps hold one
 /// kind: targets, other textures, buffers.
 fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
@@ -526,6 +538,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             return Err(Why::NoHeap);
         };
         crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
+        crate::residency::set_heap(&host.device, &heap, heap_residency_priority(one_heap, n));
         crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
         if let Some(priority) = residency_priority()
             && let Ok(dev1) = host.device.cast::<ID3D12Device1>()
@@ -626,7 +639,8 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
-    use super::{D3D12_RESIDENCY_PRIORITY_HIGH, priority_asked};
+    use super::{D3D12_RESIDENCY_PRIORITY_HIGH, heap_residency_priority, priority_asked};
+    use crate::residency::Priority;
 
     #[test]
     fn alias_pool_heaps_get_high_residency_only_when_asked() {
@@ -636,5 +650,15 @@ mod tests {
         for on in ["1", " 1 ", "on", "True", "yes"] {
             assert_eq!(priority_asked(Some(on)), Some(D3D12_RESIDENCY_PRIORITY_HIGH), "{on}");
         }
+    }
+
+    #[test]
+    fn alias_pool_heap_residency_matches_tier_and_heap_kind() {
+        // Tier-2 unified heap holds active RT/DS alongside pass resources -> Critical.
+        assert_eq!(heap_residency_priority(true, 0), Priority::Critical);
+        // Tier-1 split heaps: 0 = RT/DS -> Critical; 1 = non-RT/DS textures, 2 = buffers -> Elevated.
+        assert_eq!(heap_residency_priority(false, 0), Priority::Critical);
+        assert_eq!(heap_residency_priority(false, 1), Priority::Elevated);
+        assert_eq!(heap_residency_priority(false, 2), Priority::Elevated);
     }
 }
