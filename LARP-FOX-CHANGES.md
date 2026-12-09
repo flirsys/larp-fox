@@ -1,4 +1,4 @@
-# Larp-Fox Changelog (v2.1 – v3.1)
+# Larp-Fox Changelog (v2.1 – v3.5)
 
 **Authors (Larp-Fox fork):** [flirsys](https://github.com/flirsys) & **Antigravity (made by Fox)** (forked from [larpcity/larp](https://github.com/larpcity/larp) / [Marvisak/VIctory](https://github.com/Marvisak/VIctory)).
 
@@ -26,11 +26,34 @@
 | `v2.15` | **`4.76 ms`** (`8.1 ms` @ 7,529 draws) | **`1.45 ms`** | **`85` (`h=0, o=0`)** | Direct BAR1 `GPU_UPLOAD` `bufobj` + in-place diff, wave-batched `mips_send` barriers |
 | `v2.16` | *(deployed)* | — | — | `Readback::buffer` pool `4 -> 16`, lock-free `has_wrote`/`has_readback`, `COMPUTE` prelude coalescing, async `reap_now` for superseded textures, `pieces::UPLOAD_QUEUE` split |
 | `v3.0` | `6.29 ms` (`9.2 ms` @ **12,188** draws) | `1.40 ms` | `104` (`h=0, o=0`) | Scoped shader cache + `v1.3.1` NVIDIA shader/shadow/SSR/RayQuery fixes + `#3825` 17-op `f32->f16` + **Two-Wave Shader-Priming Preload** & **Warm-Shader Fast Lane** |
-| **`v3.1`** | *(current — Cache: NONE)* | — | — | Background `larp-alloc-reset` worker + merged `mips_send`+`texture_drain` list + cached `list7` in `copyback::behind` + lock-free `Shadow::whole_due` + `#4477` `WaitOnAddress` fence wait + `#4014` realtime `dstorage` + `LARP_REFLEX_SLEEP=0` |
+| `v3.1` | `6.23 ms` (`p95 54.95 ms`, `p99 70.22 ms`, `d50 1.86 ms`) | `1.15 ms` | `~90` (`h=0, o=0`) | Background `larp-alloc-reset` worker + merged `mips_send`+`texture_drain` list + cached `list7` + lock-free `Shadow::whole_due` + `#4477` `WaitOnAddress` + `#4014` realtime `dstorage` + `LARP_REFLEX_SLEEP=0` |
+| `v3.2` | `5.22 ms` (`p95 48.41 ms`, `p99 59.60 ms`, `sent_obj 0.01 ms`) | `0.80 ms` | `~85` (`h=0, o=0`) | Async overlapped DLSS-G / FG (`InputCopyRing` + `eval_fg` split), lockless `workers::schedule` + double-buffered `Queue` Vec reuse, lock-free `HostList::has_open_uses` |
+| `v3.3` | **`3.23 ms`** (`max 4.9 ms`, `back.open 0.00 ms`, `behind_us 0.80 ms`) | **`0.60 ms`** | `~85` (`h=0, o=0`) | Background `PreOpened` helper command-list pool (`allocator.Reset()` + `list.Reset()` off submit thread, reaped from `relay_worker`) |
+| **`v3.4`–`v3.5`** | **`3.87 ms`** @ **7,412** draws (`behind_us 0.33 ms`, GPU **94–100%**) | `0.78 ms` | `~85` (`h=0, o=0`) | **Cache: NONE!** Zero-alloc `<=48B` inline `enum Op` queue, deferred `BeginQuery`/`EndQuery`, urgent submit-path drain, 8 defer workers, `draw.rs` `last_list_view` + `Scratch` reuse, `#3951` 4x NVMe `dstorage`, `#3986` incremental stage sweep, smart High-Visuals `settings.ini` preset |
 
 ---
 
 ## Release Notes
+
+### `v3.5` (includes `v3.2`–`v3.4`) — Zero-Alloc Inline Command Queue, Async DLSS-G, PreOpened Lists & 4x NVMe Streaming (`Cache: NONE`)
+- **Zero-Allocation Inline `enum Op` Command Queue (`crates/larp-gpu/src/list.rs`):**
+  - Replaced `type Op = Box<dyn FnOnce(...)>` with a compact `<=48`-byte inline `enum Op` covering all high-frequency D3D12 recording commands (`SetPipeline`, `SetTable`, `SetConstant1`, `SetConstantsInline` <= 8 dwords, `SetConstantsBox`, `SetView`, `UploadBlock`, `SetTopology`, `SetViewport1`, `SetScissor1`, `SetBlendFactor`, `SetStencilRef`, `SetDepthBounds`, `SetQuadMask`, `SetIndexBuffer`, `SetVertexBuffer1`, `ClearVertexBuffers`, `SetTargetsInline` <= 4 RTVs + DSV, `Draw`, `DrawIndexed`, `Dispatch`, `DispatchMesh`, `BeginQuery`, `EndQuery`, `DeferWrite`, `CopyBufferRegion`, `CopyResource`, `Close`, plus `Other` fallback).
+  - Eliminates ~95%+ of ~100,000+ per-frame `Box`/`Vec` heap allocations and dynamic vtable indirect dispatches across the recording and worker threads.
+- **Deferred Occlusion Queries + Urgent Submit-Path Drain (`crates/larp-gpu/src/list.rs`, `queue.rs`):**
+  - Queued `BeginQuery`/`EndQuery` inline (`Op::BeginQuery`/`Op::EndQuery`), removing ~51 synchronous `drain()` stalls/frame from title recording threads.
+  - Added `workers::schedule_urgent` (`push_front`) + `list::prepare_submit` cooperative non-blocking `Queue::try_run` at the top of `queue::submit_cut`, preventing submitted lists from sitting behind next-frame work or stalling serially behind the first in-flight worker.
+  - Added atomic `WAITED_ANY` fast-path on `list::waited()` and scaled `LARP_DEFER_WORKERS=8` in `bin\launch.ps1` to match `subrender`'s 8 title recording threads 1:1.
+- **Hot-Path Descriptor Binding Caches (`crates/larp-gpu/src/draw.rs`):**
+  - Added `State::last_list_view` last-hit cache (~30,000+ fewer `FastMap` lookups/frame in `place()` and `stage_lists()`) and reusable `Scratch::viewed` / `Scratch::kinds` buffers (zero per-bind temporary `Vec` allocs).
+- **Background `PreOpened` Helper Command-List Pool (`v3.3`, `crates/larp-gpu/src/allocators.rs`, `host.rs`, `copyback.rs`):**
+  - Offloaded `allocator.Reset()` + `list.Reset()` onto the `ABOVE_NORMAL` `larp-alloc-reset` worker for `copyback::behind`, `small_list`, and `copy_list`, reaped directly in `relay_worker` as `FINISHED` advances (`back.open 1.22 -> 0.00 ms`, `card clock behind_us 5.51 -> 0.33 ms`!).
+- **Async Overlapped DLSS-G / Frame Generation (`v3.2`, `crates/larp-gpu/src/dlssfg.rs`, `host.rs`, `manifest.rs`):**
+  - Upgraded `COPIES` to a 3-slot `InputCopyRing` and split `dlssfg::present` on `present_queue` into a `~0.1 ms` `reads_title=true` copy list (unblocking `GRAPHICS` immediately) + `reads_title=false` neural FG evaluation running concurrently with Frame `N+1` (`LARP_FG_ASYNC_EVAL=0` opt-out), plus lock-free `HostList::has_open_uses`.
+- **Upstream `Cache: NONE` Performance Ports:**
+  - `#3951` (`crates/larp-hle/src/modules/dstorage.rs`): per-worker reopened NVMe file handles (~4x faster archive reads, p99 `329 -> 89 ms`).
+  - `#3986` (`crates/larp-gpu/src/descriptor/stage.rs`, `host.rs`): incremental quarter-page descriptor stage table sweep outside `submitted.lock()`.
+- **Smart High-Visuals `settings.ini` Preset (`v3.5`):**
+  - Preserves crisp DLSS `Balanced` + `Preset K`, `LOD/grass 0.75`, `medium` reflections/volumetrics/trees/imposters/soft-shadows/water lighting, while disabling `vrs_enabled` (stops wasted VRS compute passes since `RSSetShadingRate` is ignored on host) and matching Xbox Series X's own `low`/`256` defaults for invisible GPU killers (`tessellation`, `water_tessellation`, `shadow_grass_shadows`, `shadow_alpha_shadow_quality`, `volumetrics_lighting_quality`, `water_reflection_res_y=256`, `ssro_sample_count=1`).
 
 ### `v3.1` — Zero-Recompile Submit & GPU Feeding Upgrade (`Cache: NONE`)
 - **Async Background `ID3D12CommandAllocator::Reset()` (`crates/larp-gpu/src/allocators.rs`):**
