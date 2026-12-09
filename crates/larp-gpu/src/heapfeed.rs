@@ -341,11 +341,13 @@ static DIRECT_PTR: AtomicUsize = AtomicUsize::new(0);
 /// Copy of `cards_own` behind an `RwLock` so concurrent direct writers never
 /// contend on a mutex and `cards_own()` swaps wait for all active writers.
 static DIRECT_CARDS_OWN: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
-/// 64 KiB striped locks serializing overlapping direct BAR1 writes while
-/// allowing disjoint heap regions (materials, transient, record pool) to write
-/// in full parallel across worker threads.
-const DIRECT_STRIPE_SHIFT: usize = 16;
-const DIRECT_STRIPE_COUNT: usize = 64;
+/// 4 KiB striped locks (256 stripes) serializing overlapping direct BAR1 writes
+/// piece-by-piece while allowing disjoint heap regions (materials, transient,
+/// record pool) to write in full parallel across worker threads with zero
+/// multi-lock blocking and zero heap allocation (ported from upstream PR #4495
+/// commit 47e7d732: 16.8 ms -> 1.6 ms title-thread BAR1 lock wait).
+const DIRECT_STRIPE_SHIFT: usize = 12;
+const DIRECT_STRIPE_COUNT: usize = 256;
 static DIRECT_STRIPES: [Mutex<()>; DIRECT_STRIPE_COUNT] = [const { Mutex::new(()) }; DIRECT_STRIPE_COUNT];
 
 /// Whether direct BAR1 writes into a `GPU_UPLOAD` fed heap are enabled
@@ -378,41 +380,37 @@ fn wc_fence() {
     std::sync::atomic::fence(Ordering::SeqCst);
 }
 
+/// `[from, to)` cut at 4 KiB stripe boundaries, in order: each piece's stripe
+/// lock index in [`DIRECT_STRIPES`] and its `[at, till)` heap-offset sub-range.
+fn direct_stripe_spans(from: usize, to: usize) -> impl Iterator<Item = (usize, usize, usize)> {
+    let mut at = from;
+    std::iter::from_fn(move || {
+        if at >= to {
+            return None;
+        }
+        let stripe = at >> DIRECT_STRIPE_SHIFT;
+        let till = ((stripe + 1) << DIRECT_STRIPE_SHIFT).min(to);
+        let span = (stripe & (DIRECT_STRIPE_COUNT - 1), at, till);
+        at = till;
+        Some(span)
+    })
+}
+
 /// Copies `len` bytes from `src` into BAR1 `dst` at heap offset `heap_off`,
-/// holding only the 64 KiB stripe lock(s) touched by `[heap_off, heap_off+len)`
-/// in ascending order (deadlock-free, linearizable for overlapping writes,
-/// parallel across disjoint heap regions).
+/// locking one 4 KiB stripe at a time for each piece (deadlock-free,
+/// per-byte linearizable for overlapping writes, zero allocation, minimal
+/// contention across concurrent title worker threads).
 fn direct_copy_striped(src: usize, dst: *mut u8, len: usize, heap_off: usize) {
     if len == 0 {
         return;
     }
-    let s0 = heap_off >> DIRECT_STRIPE_SHIFT;
-    let s1 = (heap_off + len - 1) >> DIRECT_STRIPE_SHIFT;
-    if s0 == s1 {
-        let _g = DIRECT_STRIPES[s0 & (DIRECT_STRIPE_COUNT - 1)]
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        take(src, dst, len);
-        return;
+    for (stripe, at, till) in direct_stripe_spans(heap_off, heap_off + len) {
+        let delta = at - heap_off;
+        let piece_len = till - at;
+        let _g = DIRECT_STRIPES[stripe].lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: `delta + piece_len <= len`, and `dst` is valid for `len` bytes.
+        take(src + delta, unsafe { dst.add(delta) }, piece_len);
     }
-    let span = s1 - s0 + 1;
-    let mut guards = Vec::with_capacity(span.min(DIRECT_STRIPE_COUNT));
-    if span >= DIRECT_STRIPE_COUNT {
-        for stripe in &DIRECT_STRIPES {
-            guards.push(stripe.lock().unwrap_or_else(|e| e.into_inner()));
-        }
-    } else {
-        let mut indices = [0usize; DIRECT_STRIPE_COUNT];
-        for (k, slot) in indices.iter_mut().enumerate().take(span) {
-            *slot = (s0 + k) & (DIRECT_STRIPE_COUNT - 1);
-        }
-        indices[..span].sort_unstable();
-        for &idx in &indices[..span] {
-            guards.push(DIRECT_STRIPES[idx].lock().unwrap_or_else(|e| e.into_inner()));
-        }
-    }
-    take(src, dst, len);
-    drop(guards);
 }
 
 /// Flushes this core's WC store buffers before a host submission executes GPU
@@ -2954,6 +2952,26 @@ mod tests {
             .map(|(a, b)| (a as u64, 0x800 + a as u64 - 0x140, (b - a) as u64))
             .collect();
         assert_eq!(parts, vec![(0x140, 0x800, 0x10), (0x160, 0x820, 0x20)]);
+    }
+
+    #[test]
+    fn a_range_is_cut_at_the_stripes_bounds_each_piece_under_its_own_lock() {
+        let size = 1usize << DIRECT_STRIPE_SHIFT;
+        let from = 5 * size - 10;
+        let to = (DIRECT_STRIPE_COUNT + 7) * size + 3;
+        let spans: Vec<_> = direct_stripe_spans(from, to).collect();
+        assert_eq!(spans.first().map(|s| s.1), Some(from));
+        assert_eq!(spans.last().map(|s| s.2), Some(to));
+        for w in spans.windows(2) {
+            assert_eq!(w[0].2, w[1].1, "the pieces follow on");
+        }
+        for &(lock, at, till) in &spans {
+            assert!(at < till);
+            assert_eq!(at >> DIRECT_STRIPE_SHIFT, (till - 1) >> DIRECT_STRIPE_SHIFT, "one stripe a piece");
+            assert_eq!(lock, (at >> DIRECT_STRIPE_SHIFT) & (DIRECT_STRIPE_COUNT - 1));
+        }
+        assert_eq!(direct_stripe_spans(from, from).count(), 0);
+        assert_eq!(direct_stripe_spans(size, size + 1).collect::<Vec<_>>(), vec![(1, size, size + 1)]);
     }
 
     #[test]

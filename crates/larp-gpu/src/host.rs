@@ -694,6 +694,116 @@ fn keep_copy(number: u64, (pre, list): Small) {
     crate::allocators::retire_open(number, pre);
 }
 
+/// The slots a drain's events wrote (`crate::texevents::Drained::mirrors`),
+/// made by [`mirror_aside`]'s worker thread while the submission's thread sends
+/// the rest ahead of its lists (`due`, `lingered`, `small_and_heap_send`,
+/// `sparse::send`), and cooperatively by the submission's thread once it
+/// reaches [`mirrors_made`]. Ported from upstream PR #4495 commit `5712c2c9`.
+struct MirrorsAside {
+    handles: Vec<u64>,
+    /// The next slot index of `handles` to claim.
+    next: std::sync::atomic::AtomicUsize,
+    /// Slots completed so far.
+    made: std::sync::atomic::AtomicUsize,
+    /// Monotonic drain serial so the worker takes each batch at most once.
+    serial: u64,
+}
+
+static MIRRORS_ASIDE: Mutex<Option<std::sync::Arc<MirrorsAside>>> = Mutex::new(None);
+static MIRRORS_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MIRRORS_TOLD: std::sync::Condvar = std::sync::Condvar::new();
+static MIRRORS_DONE: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Minimum drain batch size to offload to the worker thread; smaller batches
+/// are built inline to avoid cross-thread wakeup overhead.
+const MIRRORS_ASIDE_FEWEST: usize = 32;
+
+fn lock_mirrors() -> std::sync::MutexGuard<'static, Option<std::sync::Arc<MirrorsAside>>> {
+    MIRRORS_ASIDE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl MirrorsAside {
+    /// Builds remaining slots until the list is drained; returns true if this
+    /// call completed the very last slot.
+    fn make(&self) -> bool {
+        let mut last = false;
+        loop {
+            let i = self.next.fetch_add(1, Ordering::Relaxed);
+            let Some(&handle) = self.handles.get(i) else { return last };
+            crate::descriptor::mirror_now(handle);
+            last = self.made.fetch_add(1, Ordering::AcqRel) + 1 == self.handles.len();
+        }
+    }
+}
+
+/// Offloads a texture-drain's descriptor mirrors to `larp-drain-mirrors` when
+/// the batch is large enough, or builds them inline when small (or if the
+/// worker thread could not be spawned).
+fn mirror_aside(handles: Vec<u64>) {
+    if handles.len() < MIRRORS_ASIDE_FEWEST {
+        for handle in handles {
+            crate::descriptor::mirror_now(handle);
+        }
+        return;
+    }
+    static WORKER_OK: OnceLock<bool> = OnceLock::new();
+    let worker_ok = *WORKER_OK.get_or_init(|| {
+        std::thread::Builder::new()
+            .name("larp-drain-mirrors".into())
+            .spawn(|| {
+                frame_thread();
+                let mut seen = 0u64;
+                loop {
+                    let aside = {
+                        let mut g = lock_mirrors();
+                        loop {
+                            match g.as_ref() {
+                                Some(a) if a.serial != seen => break a.clone(),
+                                _ => g = MIRRORS_TOLD.wait(g).unwrap_or_else(|e| e.into_inner()),
+                            }
+                        }
+                    };
+                    seen = aside.serial;
+                    if aside.make() {
+                        let _g = lock_mirrors();
+                        MIRRORS_DONE.notify_all();
+                    }
+                }
+            })
+            .is_ok()
+    });
+    if !worker_ok {
+        for handle in handles {
+            crate::descriptor::mirror_now(handle);
+        }
+        return;
+    }
+    static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let aside = std::sync::Arc::new(MirrorsAside {
+        handles,
+        next: std::sync::atomic::AtomicUsize::new(0),
+        made: std::sync::atomic::AtomicUsize::new(0),
+        serial: SERIAL.fetch_add(1, Ordering::Relaxed),
+    });
+    *lock_mirrors() = Some(aside);
+    MIRRORS_PENDING.store(true, Ordering::Release);
+    MIRRORS_TOLD.notify_one();
+}
+
+/// Cooperatively finishes any remaining slots handed to [`mirror_aside`] and
+/// waits until the worker completes any in-flight slot before `card_before`.
+fn mirrors_made() {
+    if !MIRRORS_PENDING.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let Some(aside) = lock_mirrors().take() else { return };
+    aside.make();
+    let mut g = lock_mirrors();
+    while aside.made.load(Ordering::Acquire) < aside.handles.len() {
+        g = MIRRORS_DONE.wait(g).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
 /// Copies were sent to the copy queue ([`Host::copy_send`]) that its fence
 /// is not yet signalled behind: signalled where the next host submission's
 /// queue goes behind them ([`Host::behind_copies`]).
@@ -9944,9 +10054,7 @@ impl Host {
         if !retired_hosted.is_empty() {
             reap_now(0, retired_hosted);
         }
-        for handle in drained.mirrors {
-            crate::descriptor::mirror_now(handle);
-        }
+        mirror_aside(drained.mirrors);
     }
 
     /// [`Host::texture_send`]'s part for the mip handles (`crate::mips`):
@@ -13029,6 +13137,9 @@ impl Host {
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
         crate::sparse::send(self);
+        // The slots the drain's events wrote, made aside meanwhile: before
+        // anything reads what the lists show.
+        mirrors_made();
         let t_card = std::time::Instant::now();
         PREP_STAGES_US[6].fetch_add((t_card - t_sparse).as_micros() as u64, Ordering::Relaxed);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
