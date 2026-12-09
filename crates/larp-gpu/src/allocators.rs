@@ -22,7 +22,7 @@
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -93,7 +93,7 @@ impl Drop for Lease {
         state.leases -= 1;
         if state.leases == 0 && !state.taken {
             drop(state);
-            free(self.pooled.clone());
+            enqueue_free(self.pooled.clone());
         }
     }
 }
@@ -109,9 +109,63 @@ const IDLE_MAX_MS: u64 = 30_000;
 /// Allocators reset, with no list recorded from them, by kind.
 static FREE: Mutex<[Vec<Arc<Pooled>>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
 
+/// Allocators waiting for `ID3D12CommandAllocator::Reset()` on the background
+/// reset worker so `Lease::drop` and frame rollovers never stall the submit
+/// thread on D3D12 kernel/driver allocator resets.
+struct ResetQueue {
+    pending: Mutex<[Vec<Arc<Pooled>>; 2]>,
+    ready: Condvar,
+}
+
+static RESET_QUEUE: ResetQueue = ResetQueue {
+    pending: Mutex::new([Vec::new(), Vec::new()]),
+    ready: Condvar::new(),
+};
+
+static RESET_WORKER: OnceLock<bool> = OnceLock::new();
+
+fn ensure_reset_worker() -> bool {
+    *RESET_WORKER.get_or_init(|| {
+        std::thread::Builder::new()
+            .name("larp-alloc-reset".into())
+            .spawn(|| {
+                let mut batch: Vec<Arc<Pooled>> = Vec::with_capacity(8);
+                loop {
+                    {
+                        let mut q = RESET_QUEUE.pending.lock().unwrap_or_else(|e| e.into_inner());
+                        while q[DIRECT].is_empty() && q[COPY].is_empty() {
+                            q = RESET_QUEUE.ready.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                        batch.append(&mut q[DIRECT]);
+                        batch.append(&mut q[COPY]);
+                    }
+                    for pooled in batch.drain(..) {
+                        free(pooled);
+                    }
+                }
+            })
+            .is_ok()
+    })
+}
+
+/// Resets `pooled` off the caller thread (falls back to synchronous [`free`]
+/// only if the background worker could not be spawned).
+fn enqueue_free(pooled: Arc<Pooled>) {
+    if !ensure_reset_worker() {
+        free(pooled);
+        return;
+    }
+    let kind = pooled.kind;
+    {
+        let mut q = RESET_QUEUE.pending.lock().unwrap_or_else(|e| e.into_inner());
+        q[kind].push(pooled);
+    }
+    RESET_QUEUE.ready.notify_one();
+}
+
 /// Resets an allocator no lease and no thread holds and keeps it for reuse.
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
-fn free(pooled: Arc<Pooled>) {
+fn reset_allocator(pooled: &Pooled) {
     // SAFETY: every list recorded from it since its reset gave its lease
     // back: none is recording, and none the card may still run.
     if let Err(e) = unsafe { pooled.allocator.Reset() } {
@@ -119,6 +173,10 @@ fn free(pooled: Arc<Pooled>) {
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
     pooled.last_used_ms.store(crate::host::now_ms(), Relaxed);
+}
+
+fn free(pooled: Arc<Pooled>) {
+    reset_allocator(&pooled);
     let kind = pooled.kind;
     FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
 }
@@ -187,8 +245,8 @@ fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) 
 #[cfg(test)]
 mod tests {
     use super::{
-        COPY, DIRECT, FREE, IDLE_CAP, IDLE_MAX_MS, Pooled, drain_preserving_capacity, free,
-        trim_idle, trim_kind,
+        COPY, DIRECT, FREE, IDLE_CAP, IDLE_MAX_MS, Pooled, RESET_QUEUE, drain_preserving_capacity,
+        enqueue_free, free, take, trim_idle, trim_kind,
     };
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -301,10 +359,11 @@ mod tests {
         assert_eq!(pool, vec![(3, 35_000), (4, 36_000), (5, 37_000)]);
     }
 
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn free_and_trim_idle_cap_and_expire_allocators_outside_lock() {
-        let _guard = FREE.lock().unwrap_or_else(|e| e.into_inner());
-        drop(_guard);
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dropped = Arc::new(AtomicUsize::new(0));
         {
             let mut g = FREE.lock().unwrap_or_else(|e| e.into_inner());
@@ -338,6 +397,44 @@ mod tests {
             assert!(g[COPY].is_empty());
         }
     }
+
+    #[test]
+    fn async_reset_returns_to_free_and_take_reclaims_pending() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dropped = Arc::new(AtomicUsize::new(0));
+        {
+            let mut g = FREE.lock().unwrap_or_else(|e| e.into_inner());
+            g[DIRECT].clear();
+            g[COPY].clear();
+        }
+        {
+            let mut q = RESET_QUEUE.pending.lock().unwrap_or_else(|e| e.into_inner());
+            q[DIRECT].clear();
+            q[COPY].clear();
+        }
+
+        // Enqueue via background worker and verify it lands in FREE.
+        enqueue_free(mock_pooled(DIRECT, Arc::clone(&dropped)));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if FREE.lock().unwrap_or_else(|e| e.into_inner())[DIRECT].len() == 1 {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "background allocator reset worker timed out");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        FREE.lock().unwrap_or_else(|e| e.into_inner())[DIRECT].clear();
+        assert_eq!(dropped.load(Relaxed), 1);
+
+        // Push directly into pending queue (without waking worker) and confirm take() reclaims it synchronously.
+        {
+            let mut q = RESET_QUEUE.pending.lock().unwrap_or_else(|e| e.into_inner());
+            q[COPY].push(mock_pooled(COPY, Arc::clone(&dropped)));
+        }
+        let reclaimed = take(COPY, true).expect("take() should reclaim pending allocator");
+        drop(reclaimed);
+        assert_eq!(dropped.load(Relaxed), 2);
+    }
 }
 
 impl Taken {
@@ -350,7 +447,7 @@ impl Taken {
                 state.taken = false;
                 if state.leases == 0 {
                     drop(state);
-                    free(pooled);
+                    enqueue_free(pooled);
                 }
             });
         }
@@ -423,7 +520,13 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
 /// A reset allocator of `kind`, kept or made, taken by a thread (`taken`)
 /// or by one list alone.
 fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
-    let kept = FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
+    let kept = FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].pop().or_else(|| {
+        // Reclaim an allocator already queued for background reset before
+        // creating a new D3D12 allocator so steady-state pool size never grows.
+        let pending = RESET_QUEUE.pending.lock().unwrap_or_else(|e| e.into_inner())[kind].pop()?;
+        reset_allocator(&pending);
+        Some(pending)
+    });
     let pooled = match kept {
         Some(p) => p,
         None => {

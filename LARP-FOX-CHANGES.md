@@ -1,4 +1,6 @@
-# Larp-Fox Changelog (v2.1 – v3.0)
+# Larp-Fox Changelog (v2.1 – v3.1)
+
+**Authors (Larp-Fox fork):** [flirsys](https://github.com/flirsys) & **Antigravity (made by Fox)** (forked from [larpcity/larp](https://github.com/larpcity/larp) / [Marvisak/VIctory](https://github.com/Marvisak/VIctory)).
 
 > **Testing & Hardware Disclaimer:**
 > Every Larp-Fox optimization in this fork was built and tested **exclusively on one laptop**:
@@ -23,11 +25,26 @@
 | `v2.14` | `6.85 ms` (`11.1 ms`) | `2.50 ms` | `177` (`h=0, o=68`) | Lock-free `sync_direct()` (eliminates future-frame worker livelock), async mip-downgrade tex alloc |
 | `v2.15` | **`4.76 ms`** (`8.1 ms` @ 7,529 draws) | **`1.45 ms`** | **`85` (`h=0, o=0`)** | Direct BAR1 `GPU_UPLOAD` `bufobj` + in-place diff, wave-batched `mips_send` barriers |
 | `v2.16` | *(deployed)* | — | — | `Readback::buffer` pool `4 -> 16`, lock-free `has_wrote`/`has_readback`, `COMPUTE` prelude coalescing, async `reap_now` for superseded textures, `pieces::UPLOAD_QUEUE` split |
-| **`v3.0`** | *(current)* | — | — | Scoped shader cache + `v1.3.1` NVIDIA shader/shadow/SSR/RayQuery fixes + `#3825` 17-op `f32->f16` + `#4434` upgraded with **Two-Wave Shader-Priming Preload** & **Warm-Shader Fast Lane** |
+| `v3.0` | `6.29 ms` (`9.2 ms` @ **12,188** draws) | `1.40 ms` | `104` (`h=0, o=0`) | Scoped shader cache + `v1.3.1` NVIDIA shader/shadow/SSR/RayQuery fixes + `#3825` 17-op `f32->f16` + **Two-Wave Shader-Priming Preload** & **Warm-Shader Fast Lane** |
+| **`v3.1`** | *(current — Cache: NONE)* | — | — | Background `larp-alloc-reset` worker + merged `mips_send`+`texture_drain` list + cached `list7` in `copyback::behind` + lock-free `Shadow::whole_due` + `#4477` `WaitOnAddress` fence wait + `#4014` realtime `dstorage` + `LARP_REFLEX_SLEEP=0` |
 
 ---
 
 ## Release Notes
+
+### `v3.1` — Zero-Recompile Submit & GPU Feeding Upgrade (`Cache: NONE`)
+- **Async Background `ID3D12CommandAllocator::Reset()` (`crates/larp-gpu/src/allocators.rs`):**
+  - Offloaded `Lease::drop` and frame-rollover `ID3D12CommandAllocator::Reset()` to a dedicated `larp-alloc-reset` worker thread so allocator resets no longer block the submit thread inside `copyback::behind`, `mips_send`, `texture_drain`, and `copy_send`.
+  - `take()` reclaims directly from `RESET_QUEUE` before creating new allocators so steady-state pool memory never grows.
+- **Merged `mips_send` + `texture_drain` Command List & Copyback Fast Path (`crates/larp-gpu/src/host.rs`, `copyback.rs`, `barriers.rs`):**
+  - When `prelude_sends` coalescing is active, `mips_send` and `texture_drain` share a single open `small_list`, cutting streaming-frame command-list `Reset`/`Close` and `ExecuteCommandLists` entries in half; reused TLS `FastMap` in `mips_send`.
+  - Cached `(ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7)` inside `HostList::behind`, added `barriers::record_textures_7`, reused TLS bracket scratch buffers in `copyback::behind`, and released `HostList::leases` before dropping old leases and opening command lists.
+- **Lock-Free Unwatched Buffer Gate (`crates/larp-gpu/src/shadow.rs`, `draw.rs`):**
+  - Replaced the global `WHOLE` mutex + unbounded `FastMap` in `State::heap_buffers` with per-`Shadow::whole_at` (`AtomicU64`) + `Shadow::whole_due(frame)` (from `#4178`, while keeping our `PublishedSpans` + `OwnedBatch` + `WatchIndex`).
+- **GPU Feeding & Laptop Power/Thermal Headroom:**
+  - Ported upstream `#4477` (`WaitOnAddress` replacing the `+0x4FB0AD0` CPU spin-wait loop, freeing CPU watts/thermals for GPU Dynamic Boost on laptops).
+  - Ported upstream `#4014` (preserves `dstorage` realtime request priority during fast traversal) and `#3062`/`#3772` (warm-manifest D3D12 content hash & diagnostic-knob preservation).
+  - Enabled `LARP_REFLEX_SLEEP=0` in `bin\launch.ps1` (keeps Streamline Reflex & PCL markers active for DLSS Frame Generation while removing 11–20 ms pre-tick CPU sleeps that starved the GPU down to 83–89% busy).
 
 ### `v3.0` — Upstream `v1.3.1` Shader & Visual Upgrade + Accelerated Shader Recompilation
 - **Accelerated Shader/Pipeline Recompilation (`crates/larp-gpu/src/pipeline/make.rs`):**

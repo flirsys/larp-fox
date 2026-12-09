@@ -4053,8 +4053,8 @@ pub(crate) struct HostList {
     prelude: OnceLock<Option<ID3D12GraphicsCommandList>>,
     /// For `crate::copyback`: the list that runs behind the submission
     /// this list ends, copying the textures read through readback buffers
-    /// that it wrote, made when it is first needed.
-    behind: OnceLock<Option<ID3D12GraphicsCommandList>>,
+    /// that it wrote, made when it is first needed (with cached `list7`).
+    behind: OnceLock<Option<(ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7)>>,
     /// The leases of the allocators the list, its prelude and its list
     /// behind were last recorded from ([`LEASE_LIST`], [`LEASE_PRELUDE`],
     /// [`LEASE_BEHIND`]), held until that recording is done with: the list
@@ -9743,16 +9743,44 @@ impl Host {
     fn texture_send(&self, number: u64, mut coalesce: Option<&mut PreludeSends>) {
         let _zone = larp_tracy::zone!("texture_send");
         let t0 = std::time::Instant::now();
+        // When coalesced into `prelude_sends`, share one open `small_list` across
+        // `mips_send` and `texture_drain` so heavy streaming frames avoid a second
+        // command-list Reset/Close and ExecuteCommandLists entry.
+        let mut shared_list: Option<Small> = None;
+        let can_share = coalesce.is_some();
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
-        self.mips_send(number, coalesce.as_deref_mut());
+        self.mips_send(number, coalesce.as_deref_mut(), can_share.then_some(&mut shared_list));
         let t1 = std::time::Instant::now();
         TEX_SUB_US[0].fetch_add((t1 - t0).as_micros() as u64, Ordering::Relaxed);
         let drained = crate::texevents::take();
         let t2 = std::time::Instant::now();
         TEX_SUB_US[1].fetch_add((t2 - t1).as_micros() as u64, Ordering::Relaxed);
         if let Some(drained) = drained {
-            self.texture_drain(number, drained, coalesce);
+            self.texture_drain(number, drained, coalesce.as_deref_mut(), can_share.then_some(&mut shared_list));
+        }
+        if let Some((lease, list)) = shared_list {
+            let sent = unsafe {
+                crate::cardzones::layer_close(&list);
+                crate::submitzones::host(|| -> windows::core::Result<()> {
+                    list.Close()?;
+                    if let Some(batch) = coalesce.as_deref_mut() {
+                        batch.push(list.cast()?);
+                    } else {
+                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    }
+                    Ok(())
+                })
+            };
+            if let Err(e) = sent {
+                fail(format_args!("the texture/mip uploads could not be sent ({e})"));
+            }
+            if coalesce.is_some() {
+                crate::cardzones::layer_prepend(&list, crate::queues::GRAPHICS);
+            } else {
+                self.card_sent(crate::queues::GRAPHICS);
+            }
+            keep_small(number, (lease, list), Vec::new());
         }
         let t3 = std::time::Instant::now();
         TEX_SUB_US[2].fetch_add((t3 - t2).as_micros() as u64, Ordering::Relaxed);
@@ -9787,7 +9815,13 @@ impl Host {
     }
 
     /// [`Host::texture_send`]'s drain of what the events queued.
-    fn texture_drain(&self, number: u64, drained: crate::texevents::Drained, coalesce: Option<&mut PreludeSends>) {
+    fn texture_drain(
+        &self,
+        number: u64,
+        drained: crate::texevents::Drained,
+        coalesce: Option<&mut PreludeSends>,
+        shared: Option<&mut Option<Small>>,
+    ) {
         // Slots showing a texture whose memory was released keep it for
         // the lists that may still read them (`crate::texevents::linger`).
         for (handle, hosted) in drained.unbind {
@@ -9798,11 +9832,29 @@ impl Host {
             // in heaps: not tracked per flight.)
             self.graphics_send(crate::queues::SEND_EVENT_TEXTURES, |_| false);
             let read = crate::texevents::shader_read();
-            let Some((lease, list)) = self.small_list() else {
-                fail(format_args!("no host list for the texture events' uploads"));
-            };
             let ahead = coalesce.is_none();
-            crate::cardzones::layer(&list, ahead, "layer: texture uploads");
+            let mut own_list: Option<Small> = None;
+            let (list_ref, deferred_close) = match shared {
+                Some(slot) => {
+                    if slot.is_none() {
+                        let Some(opened) = self.small_list() else {
+                            fail(format_args!("no host list for the texture events' uploads"));
+                        };
+                        crate::cardzones::layer(&opened.1, ahead, "layer: texture uploads");
+                        *slot = Some(opened);
+                    }
+                    (&slot.as_ref().unwrap().1, true)
+                }
+                None => {
+                    let Some(opened) = self.small_list() else {
+                        fail(format_args!("no host list for the texture events' uploads"));
+                    };
+                    crate::cardzones::layer(&opened.1, ahead, "layer: texture uploads");
+                    own_list = Some(opened);
+                    (&own_list.as_ref().unwrap().1, false)
+                }
+            };
+            let list = list_ref;
             // Each texture moves once to the copy state and once out of it,
             // however many uploads of it the drain has.
             // (Each with its texture, made here if neither the texture
@@ -9866,16 +9918,18 @@ impl Host {
                     if !to_read.is_empty() {
                         list.ResourceBarrier(&to_read);
                     }
-                    crate::cardzones::layer_close(&list);
-                    crate::submitzones::host(|| -> windows::core::Result<()> {
-                        list.Close()?;
-                        if let Some(batch) = coalesce {
-                            batch.push(list.cast()?);
-                        } else {
-                            self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                        }
-                        Ok(())
-                    })?;
+                    if !deferred_close {
+                        crate::cardzones::layer_close(list);
+                        crate::submitzones::host(|| -> windows::core::Result<()> {
+                            list.Close()?;
+                            if let Some(batch) = coalesce {
+                                batch.push(list.cast()?);
+                            } else {
+                                self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                            }
+                            Ok(())
+                        })?;
+                    }
                     Ok(())
                 })()
             };
@@ -9885,12 +9939,14 @@ impl Host {
             for (h, _) in &textures {
                 h.set_sent(number);
             }
-            if ahead {
-                self.card_sent(crate::queues::GRAPHICS);
-            } else {
-                crate::cardzones::layer_prepend(&list, crate::queues::GRAPHICS);
+            if let Some((lease, list)) = own_list {
+                if ahead {
+                    self.card_sent(crate::queues::GRAPHICS);
+                } else {
+                    crate::cardzones::layer_prepend(&list, crate::queues::GRAPHICS);
+                }
+                keep_small(number, (lease, list), Vec::new());
             }
-            keep_small(number, (lease, list), Vec::new());
         }
         // Until this submission has finished (it is counted started).
         let mut sent_arenas = Vec::new();
@@ -9932,7 +9988,12 @@ impl Host {
     /// showing the handle are made again ([`crate::texevents::hold`] keeps
     /// each on its old texture until the new one's copies run before every
     /// list that can read it).
-    fn mips_send(&self, number: u64, mut coalesce: Option<&mut PreludeSends>) {
+    fn mips_send(
+        &self,
+        number: u64,
+        mut coalesce: Option<&mut PreludeSends>,
+        shared: Option<&mut Option<Small>>,
+    ) {
         use crate::mips::Op;
         use crate::texevents::Hosted;
         // The kept textures' look at the card's memory, once a submission.
@@ -9985,39 +10046,50 @@ impl Host {
             },
         }
         let t_tex = std::time::Instant::now();
+        thread_local! {
+            static MIPS_SEEN_INDEX: std::cell::RefCell<FastMap<usize, usize>> =
+                std::cell::RefCell::new(FastMap::default());
+        }
         let mut seen: Vec<Seen> = Vec::new();
-        let mut seen_index: FastMap<usize, usize> = FastMap::default();
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
         let mut arenas = Vec::new();
         let mut resolved: Vec<ResolvedOp<'_>> = Vec::with_capacity(ops.len());
-        for op in &ops {
-            match op {
-                Op::Upload { into, buffer, copies, arena } => {
-                    if arena.is_none() {
-                        buffers.push(buffer.clone());
+        MIPS_SEEN_INDEX.with(|cell| {
+            let mut seen_index = cell.borrow_mut();
+            seen_index.clear();
+            for op in &ops {
+                match op {
+                    Op::Upload { into, buffer, copies, arena } => {
+                        if arena.is_none() {
+                            buffers.push(buffer.clone());
+                        }
+                        if let Some(a) = arena {
+                            arenas.push(*a);
+                        }
+                        let Some(i) = find(&mut seen, &mut seen_index, into) else { continue };
+                        resolved.push(ResolvedOp::Upload { into: i, buffer, copies });
                     }
-                    if let Some(a) = arena {
-                        arenas.push(*a);
+                    Op::Copy { from, into, subresources } => {
+                        let (Some(f), Some(i)) = (
+                            find(&mut seen, &mut seen_index, from),
+                            find(&mut seen, &mut seen_index, into),
+                        ) else {
+                            continue;
+                        };
+                        resolved.push(ResolvedOp::Copy { from: f, into: i, subresources });
                     }
-                    let Some(i) = find(&mut seen, &mut seen_index, into) else { continue };
-                    resolved.push(ResolvedOp::Upload { into: i, buffer, copies });
-                }
-                Op::Copy { from, into, subresources } => {
-                    let (Some(f), Some(i)) = (
-                        find(&mut seen, &mut seen_index, from),
-                        find(&mut seen, &mut seen_index, into),
-                    ) else {
-                        continue;
-                    };
-                    resolved.push(ResolvedOp::Copy { from: f, into: i, subresources });
-                }
-                Op::Shows { handle, hosted } => {
-                    let _ = find(&mut seen, &mut seen_index, hosted);
-                    shows.push((*handle, hosted.clone()));
+                    Op::Shows { handle, hosted } => {
+                        let _ = find(&mut seen, &mut seen_index, hosted);
+                        shows.push((*handle, hosted.clone()));
+                    }
                 }
             }
-        }
+            seen_index.clear();
+            if seen_index.capacity() > 4096 {
+                seen_index.shrink_to(1024);
+            }
+        });
         MIPS_SUB_US[1].fetch_add(t_tex.elapsed().as_micros() as u64, Ordering::Relaxed);
         let t_rec = std::time::Instant::now();
         let needs_list = !resolved.is_empty()
@@ -10025,10 +10097,28 @@ impl Host {
         if needs_list {
             let ahead = coalesce.is_none();
             self.graphics_send(crate::queues::SEND_MIP_HANDLES, |_| false);
-            let Some((lease, list)) = self.small_list() else {
-                fail(format_args!("no host list for the mip handles' copies"));
+            let mut own_list: Option<Small> = None;
+            let (list_ref, deferred_close) = match shared {
+                Some(slot) => {
+                    if slot.is_none() {
+                        let Some(opened) = self.small_list() else {
+                            fail(format_args!("no host list for the mip handles' copies"));
+                        };
+                        crate::cardzones::layer(&opened.1, ahead, "layer: mip handles' copies");
+                        *slot = Some(opened);
+                    }
+                    (&slot.as_ref().unwrap().1, true)
+                }
+                None => {
+                    let Some(opened) = self.small_list() else {
+                        fail(format_args!("no host list for the mip handles' copies"));
+                    };
+                    crate::cardzones::layer(&opened.1, ahead, "layer: mip handles' copies");
+                    own_list = Some(opened);
+                    (&own_list.as_ref().unwrap().1, false)
+                }
             };
-            crate::cardzones::layer(&list, ahead, "layer: mip handles' copies");
+            let list = list_ref;
             // SAFETY: the list's last submission finished; live textures and
             // upload buffers (retired below, held until then), footprints and
             // subresources inside them.
@@ -10128,28 +10218,32 @@ impl Host {
                     if !barriers.is_empty() {
                         list.ResourceBarrier(&barriers);
                     }
-                    crate::cardzones::layer_close(&list);
-                    crate::submitzones::host(|| -> windows::core::Result<()> {
-                        list.Close()?;
-                        if let Some(batch) = coalesce.as_deref_mut() {
-                            batch.push(list.cast()?);
-                        } else {
-                            self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                        }
-                        Ok(())
-                    })?;
+                    if !deferred_close {
+                        crate::cardzones::layer_close(list);
+                        crate::submitzones::host(|| -> windows::core::Result<()> {
+                            list.Close()?;
+                            if let Some(batch) = coalesce.as_deref_mut() {
+                                batch.push(list.cast()?);
+                            } else {
+                                self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                            }
+                            Ok(())
+                        })?;
+                    }
                     Ok(())
                 })()
             };
             if let Err(e) = sent {
                 fail(format_args!("the mip handles' copies could not be sent ({e})"));
             }
-            if ahead {
-                self.card_sent(crate::queues::GRAPHICS);
-            } else {
-                crate::cardzones::layer_prepend(&list, crate::queues::GRAPHICS);
+            if let Some((lease, list)) = own_list {
+                if ahead {
+                    self.card_sent(crate::queues::GRAPHICS);
+                } else {
+                    crate::cardzones::layer_prepend(&list, crate::queues::GRAPHICS);
+                }
+                keep_small(number, (lease, list), Vec::new());
             }
-            keep_small(number, (lease, list), Vec::new());
         }
         for s in &seen {
             s.hosted.drained();
@@ -13843,10 +13937,13 @@ impl HostList {
     /// the side's last recording gives its allocator back first. Only once
     /// the side's last submission has finished.
     fn open_side(&self, side: usize, list: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
-        let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
-        leases[side] = None;
+        let prev = {
+            let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
+            leases[side].take()
+        };
+        drop(prev);
         let lease = crate::submitzones::host(|| crate::allocators::open(crate::allocators::DIRECT, list))?;
-        leases[side] = Some(lease);
+        self.leases.lock().unwrap_or_else(|e| e.into_inner())[side] = Some(lease);
         if side == LEASE_LIST {
             self.dirty.store(true, Ordering::Relaxed);
         }
@@ -14816,13 +14913,23 @@ impl HostList {
     /// submission this list ends (`record` fills it) and returns it closed.
     /// As for the prelude, the list is not executing: a host list is
     /// submitted again only once its last submission has run.
-    pub(crate) fn record_behind(&self, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> Option<ID3D12CommandList> {
-        let list = self.behind.get_or_init(|| host().and_then(|h| h.prelude_list())).as_ref()?;
+    pub(crate) fn record_behind(
+        &self,
+        record: impl FnOnce(&ID3D12GraphicsCommandList, &ID3D12GraphicsCommandList7),
+    ) -> Option<ID3D12CommandList> {
+        let (list, list7) = self
+            .behind
+            .get_or_init(|| {
+                let list = host().and_then(|h| h.prelude_list())?;
+                let list7 = list.cast::<ID3D12GraphicsCommandList7>().ok()?;
+                Some((list, list7))
+            })
+            .as_ref()?;
         // SAFETY: as above; the caller records commands on live objects.
         let recorded = unsafe {
             self.open_side(LEASE_BEHIND, list).and_then(|()| {
                 crate::cardzones::layer(list, false, "layer: copies back behind the lists");
-                record(list);
+                record(list, list7);
                 crate::cardzones::layer_close(list);
                 list.Close()
             })

@@ -4343,27 +4343,13 @@ impl State {
         // the garbage ended runs (the card stopped answering 14-90 frames
         // into the opening cutscene; with every frame it ran on). The pass
         // costs some 30 ms a frame this way.
-        // (The batch's copies are not refreshed: none is asked of `WHOLE`.)
-        static WHOLE: std::sync::Mutex<Option<crate::host::FastMap<usize, u64>>> = std::sync::Mutex::new(None);
-        if !spans.is_empty() {
-            let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
-            let whole = whole.get_or_insert_with(Default::default);
-            for (shadow, from, to) in spans.iter() {
-                if shadow.unwatched() {
-                    // By the copy's number: a copy made where one let go was
-                    // (`shadow::let_go_idle`) has never been refreshed.
-                    let key = shadow.id() as usize;
-                    // At most one whole refresh of it a frame.
-                    const EVERY: u64 = 1;
-                    match whole.get(&key) {
-                        Some(&last) if frame < last + EVERY => continue,
-                        _ => {
-                            whole.insert(key, frame);
-                        }
-                    }
-                }
-                shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
+        // (The batch's copies are not refreshed; per-Shadow monotonic atomic
+        // `whole_due(frame)` replaces the global `WHOLE` mutex/map.)
+        for (shadow, from, to) in spans.iter() {
+            if shadow.unwatched() && !shadow.whole_due(frame) {
+                continue;
             }
+            shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
         }
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         let copies = published.owned.len() + spans.len();

@@ -255,25 +255,36 @@ pub(crate) fn behind(
     // Behind the runs' lists each is in the layouts they leave it in
     // (`crate::host` applied them as it took the lists): taken to where a
     // copy reads it, where those do not hold that, and back.
-    let mut to = Vec::new();
-    let mut from = Vec::new();
-    for (i, (_, copy)) in kept.iter().enumerate() {
-        if !first_pointer(&kept, i, |(_, copy)| Arc::as_ptr(copy) as usize) {
-            continue;
-        }
-        let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
-        if !there.is_empty() {
-            moved.push(Arc::as_ptr(copy) as usize);
-        }
-        to.extend(there);
-        from.extend(back);
+    thread_local! {
+        static BRACKET_SCRATCH: std::cell::RefCell<(Vec<crate::barriers::Texture>, Vec<crate::barriers::Texture>)> =
+            const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
     }
-    let list = last.record_behind(|list| {
-        // The textures are live (the runs and the work hold them).
-        crate::barriers::record_textures(list, &to);
-        buffers::record(list, &kept);
-        crate::barriers::record_textures(list, &from);
-        readbacks::record(list, &buffer_copies);
+    let list = BRACKET_SCRATCH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let (to, from) = &mut *guard;
+        to.clear();
+        from.clear();
+        for (i, (_, copy)) in kept.iter().enumerate() {
+            if !first_pointer(&kept, i, |(_, copy)| Arc::as_ptr(copy) as usize) {
+                continue;
+            }
+            let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
+            if !there.is_empty() {
+                moved.push(Arc::as_ptr(copy) as usize);
+            }
+            to.extend(there);
+            from.extend(back);
+        }
+        let list = last.record_behind(|list, list7| {
+            // The textures are live (the runs and the work hold them).
+            crate::barriers::record_textures_7(list7, to);
+            buffers::record(list, &kept);
+            crate::barriers::record_textures_7(list7, from);
+            readbacks::record(list, &buffer_copies);
+        });
+        to.clear();
+        from.clear();
+        list
     });
     BACK_SUB_US[2].fetch_add(t2.elapsed().as_micros() as u64, Relaxed);
     let Some(list) = list else {

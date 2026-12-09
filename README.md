@@ -1,18 +1,21 @@
 # Larp-Fox (Personal Performance Fork of `larpcity/larp`)
 
 > [!WARNING]
-> **Hardware & Testing Disclaimer:** This fork (**Larp-Fox v3.0**) was developed and tested **ONLY on my own laptop** (`AMD Ryzen 7 H 255`, `16 GB RAM`, `NVIDIA GeForce RTX 5050 Laptop GPU 8 GB` with Resizable BAR / `GPU_UPLOAD`, `Windows 11 x64`).
+> **Hardware & Testing Disclaimer:** This fork (**Larp-Fox v3.1**) was developed and tested **ONLY on my own laptop** (`AMD Ryzen 7 H 255`, `16 GB RAM`, `NVIDIA GeForce RTX 5050 Laptop GPU 8 GB` with Resizable BAR / `GPU_UPLOAD`, `Windows 11 x64`).
 > It has **not** been tested on AMD Radeon, Intel Arc, non-ReBAR GPUs, Linux/Proton, or other hardware configurations. Use at your own risk — Direct BAR1 `GPU_UPLOAD` paths fall back automatically to `DEFAULT` heaps if unsupported and can be disabled individually via `LARP_HEAP_DIRECT=0` and `LARP_BUFOBJ_DIRECT=0`.
 
 A performance-focused personal fork of [larpcity/larp](https://github.com/larpcity/larp) (itself a modified version of [VIctory](https://github.com/Marvisak/VIctory)), running an Xbox Series title natively on Windows from files the user supplies.
 
+**Authors (Larp-Fox fork):** [flirsys](https://github.com/flirsys) & **Antigravity (made by Fox)** — built on top of [larpcity/larp](https://github.com/larpcity/larp) and [Marvisak/VIctory](https://github.com/Marvisak/VIctory).
+
 **This repository contains no game files, code, saves, or assets.** Licensed under **GPL-3.0-or-later** ([LICENSE](LICENSE)).
 
-### What's New in Larp-Fox v3.0 (Full Details in [`LARP-FOX-CHANGES.md`](LARP-FOX-CHANGES.md))
-- **Direct BAR1 `GPU_UPLOAD` (ReBAR) Fast Paths:** both the fed graphics heap (`heapfeed`) and GPU-read-only buffer objects (`bufobj`, with single-pass in-place diff & 16 MiB `GPU_UPLOAD` slabs) write directly to VRAM via AVX2 WC stores, bypassing `Staging` and `copy_queue` (`h=0, o=0`; cuts copy-queue operations by ~99% and CPU `preparing` time from `13.75 ms` -> `4.76 ms` in-world on the test laptop).
-- **Faster Shader & Pipeline Recompilation:** `#4434` shader-compile deduplication (`GRAPHICS_SCAN=1024`) + **Two-Wave Shader-Priming Preload** (primes ~1,100 unique shaders first before ~74k sibling PSOs) + **Warm-Shader Fast Lane** (sibling PSOs bypass the cold-compile RAM gate once their shaders are already compiled in the driver cache) + **Scoped Shader Cache** (`#3099`/`#3683`/`#3875`).
+### What's New in Larp-Fox v3.1 (Full Details in [`LARP-FOX-CHANGES.md`](LARP-FOX-CHANGES.md))
+- **Async Allocator Reset & Unified Texture/Mip Submission (`v3.1`, Cache: NONE):** background `larp-alloc-reset` worker offloads `ID3D12CommandAllocator::Reset()` off the submit thread; `mips_send` and `texture_drain` share one open command list per submission; cached `ID3D12GraphicsCommandList7` in `copyback::behind`; lock-free per-`Shadow::whole_due` replacing the global `WHOLE` mutex/map; `LARP_REFLEX_SLEEP=0` keeps Streamline Reflex/PCL markers for DLSS FG without starving the GPU; upstream `#4477` (`WaitOnAddress` fence wait), `#4014` (`dstorage` realtime priority), and `#3062`/`#3772` warm-manifest hardening.
+- **Direct BAR1 `GPU_UPLOAD` (ReBAR) Fast Paths (`v2.13` + `v2.15`):** both the fed graphics heap (`heapfeed`) and GPU-read-only buffer objects (`bufobj`, with single-pass in-place diff & 16 MiB `GPU_UPLOAD` slabs) write directly to VRAM via AVX2 WC stores, bypassing `Staging` and `copy_queue` (`h=0, o=0`; cuts copy-queue operations by ~99% and CPU `preparing` time from `13.75 ms` -> `4.76 ms` in-world on the test laptop).
+- **Faster Shader & Pipeline Recompilation (`v3.0`):** `#4434` shader-compile deduplication (`GRAPHICS_SCAN=1024`) + **Two-Wave Shader-Priming Preload** (primes ~1,100 unique shaders first before ~74k sibling PSOs) + **Warm-Shader Fast Lane** (sibling PSOs bypass the cold-compile RAM gate once their shaders are already compiled in the driver cache) + **Scoped Shader Cache** (`#3099`/`#3683`/`#3875`).
 - **Latest `v1.3.1` Shader & NVIDIA Fixes + Native SM 6.2 FP16:** keeps `#759` native FP16, `#781` CFG/PHI/guarded demand, `#484` `LARP_HOST_FLOAT`, and `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES`, combined with `#3825` (17-op `f32->f16` RNE), `#432`/`#2586` (exact 32-lane NVIDIA tiled sun shadows), `#2811`/`#433` (`USER_ZERO` black/flickering object fix), `#3251` (SSR 4×4 fix), `#2206` (static-sampler generation tag), and `#3586` (`RayQuery` `TMin` clamp).
-- **Submit & Streaming Frame-Pacing Suite:** 4-worker `larp-textures`/`larp-detile` pools, wave-batched `mips_send` barriers, `COMPUTE` prelude coalescing, async `larp-reaper` texture drops, `Readback::buffer` pool cap `4 -> 16`, and `pieces::UPLOAD_QUEUE` lock split.
+- **Submit & Streaming Frame-Pacing Suite (`v2.5`–`v2.16`):** 4-worker `larp-textures`/`larp-detile` pools, wave-batched `mips_send` barriers, `COMPUTE` prelude coalescing, async `larp-reaper` texture drops, `Readback::buffer` pool cap `4 -> 16`, and `pieces::UPLOAD_QUEUE` lock split.
 
 ---
 
