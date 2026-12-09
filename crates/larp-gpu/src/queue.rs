@@ -289,6 +289,7 @@ fn submit_cut(this: This, lists: &[This]) {
     let Some(host) = crate::host::host() else {
         return;
     };
+    crate::list::prepare_submit(lists);
     let first = if lock(&queue(this).held).is_empty() {
         lists
             .iter()

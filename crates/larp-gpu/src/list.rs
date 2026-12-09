@@ -176,8 +176,207 @@ const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 
 /// A command of the title's for its host list, run later in order
-/// ([`with_state`]).
-type Op = Box<dyn FnOnce(&crate::host::HostList, &mut crate::draw::State) + Send>;
+/// ([`push_op`], [`with_state`]).
+///
+/// High-frequency commands are stored inline (zero per-command heap allocation
+/// and zero dynamic vtable dispatch) while keeping every command <= 48 bytes so
+/// worker batches stay dense in L1/L2 cache.
+enum Op {
+    SetPipeline(usize),
+    SetTable {
+        handle: u64,
+        noted: u64,
+        slot: u32,
+        compute: bool,
+    },
+    SetConstant1 {
+        slot: u32,
+        value: u32,
+        offset: u32,
+        compute: bool,
+    },
+    SetConstantsInline {
+        values: [u32; 8],
+        slot: u32,
+        offset: u32,
+        len: u8,
+        compute: bool,
+    },
+    SetConstantsBox {
+        values: Box<[u32]>,
+        slot: u32,
+        offset: u32,
+        compute: bool,
+    },
+    SetView {
+        address: u64,
+        size: u64,
+        slot: u32,
+        compute: bool,
+    },
+    UploadBlock {
+        address: u64,
+        size: u64,
+    },
+    SetTopology(u32),
+    SetViewport1(windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT),
+    SetScissor1(windows::Win32::Foundation::RECT),
+    SetBlendFactor(Option<[f32; 4]>),
+    SetStencilRef(u32),
+    SetDepthBounds(f32, f32),
+    SetQuadMask(u64),
+    SetIndexBuffer(Option<crate::draw::IndexView>),
+    SetVertexBuffer1 {
+        view: crate::draw::VertexView,
+        start: u32,
+    },
+    ClearVertexBuffers {
+        start: u32,
+        count: u32,
+    },
+    SetTargetsInline {
+        handles: [u64; 4],
+        depth: u64,
+        count: u8,
+    },
+    Draw {
+        vertices: u32,
+        instances: u32,
+        first: u32,
+        first_instance: u32,
+    },
+    DrawIndexed {
+        indices: u32,
+        instances: u32,
+        first: u32,
+        base: i32,
+        first_instance: u32,
+    },
+    Dispatch {
+        x: u32,
+        y: u32,
+        z: u32,
+        threads: bool,
+    },
+    DispatchMesh(u32),
+    BeginQuery {
+        heap: usize,
+        kind: u32,
+        index: u32,
+    },
+    EndQuery {
+        heap: usize,
+        kind: u32,
+        index: u32,
+    },
+    DeferWrite {
+        address: u64,
+        what: Written,
+        bytes: usize,
+    },
+    CopyBufferRegion {
+        dst: usize,
+        dst_offset: u64,
+        src: usize,
+        src_offset: u64,
+        len: u64,
+    },
+    CopyResource {
+        dst: usize,
+        src: usize,
+    },
+    Close,
+    Other(Box<dyn FnOnce(&crate::host::HostList, &mut crate::draw::State) + Send>),
+}
+
+const _: () = assert!(std::mem::size_of::<Op>() <= 48);
+
+impl Op {
+    #[inline]
+    fn run(self, list: &crate::host::HostList, state: &mut crate::draw::State) {
+        match self {
+            Op::SetPipeline(pipeline) => state.set_pipeline(pipeline as This),
+            Op::SetTable { handle, noted, slot, compute } => {
+                state.set_table(compute, slot, handle, (noted != 0).then_some(noted));
+            }
+            Op::SetConstant1 { slot, value, offset, compute } => {
+                state.set_constants(compute, slot, &[value], offset);
+            }
+            Op::SetConstantsInline { values, slot, offset, len, compute } => {
+                state.set_constants(compute, slot, &values[..usize::from(len)], offset);
+            }
+            Op::SetConstantsBox { values, slot, offset, compute } => {
+                state.set_constants(compute, slot, &values, offset);
+            }
+            Op::SetView { address, size, slot, compute } => {
+                state.set_view(compute, slot, address, size);
+            }
+            Op::UploadBlock { address, size } => state.upload_block(address, size),
+            Op::SetTopology(topology) => state.set_topology(list, topology),
+            Op::SetViewport1(vp) => state.set_viewports(list, std::slice::from_ref(&vp)),
+            Op::SetScissor1(rect) => state.set_scissors(list, std::slice::from_ref(&rect)),
+            Op::SetBlendFactor(factor) => state.set_blend_factor(list, factor.as_ref()),
+            Op::SetStencilRef(reference) => state.set_stencil_ref(list, reference),
+            Op::SetDepthBounds(min, max) => state.set_depth_bounds(list, min, max),
+            Op::SetQuadMask(mask) => state.set_quad_mask(mask),
+            Op::SetIndexBuffer(view) => state.set_index_buffer(view.as_ref()),
+            Op::SetVertexBuffer1 { view, start } => {
+                state.set_vertex_buffers(start, std::slice::from_ref(&view));
+            }
+            Op::ClearVertexBuffers { start, count } => state.clear_vertex_buffers(start, count),
+            Op::SetTargetsInline { handles, depth, count } => {
+                state.set_targets(list, &handles[..usize::from(count)], depth);
+            }
+            Op::Draw { vertices, instances, first, first_instance } => {
+                state.draw(list, vertices, instances, first, first_instance);
+            }
+            Op::DrawIndexed { indices, instances, first, base, first_instance } => {
+                state.draw_indexed(list, indices, instances, first, base, first_instance);
+            }
+            Op::Dispatch { x, y, z, threads } => state.dispatch(list, x, y, z, threads),
+            Op::DispatchMesh(x) => state.dispatch_mesh(list, x),
+            Op::BeginQuery { heap, kind, index } => crate::query::begin(list, heap as This, kind, index),
+            Op::EndQuery { heap, kind, index } => crate::query::end(list, heap as This, kind, index),
+            Op::DeferWrite { address, what, bytes } => defer_write_on(list, address, what, bytes),
+            Op::CopyBufferRegion { dst, dst_offset, src, src_offset, len } => {
+                copy_buffer_region_on(list, dst as This, dst_offset, src as This, src_offset, len);
+            }
+            Op::CopyResource { dst, src } => copy_resource_on(list, dst as This, src as This),
+            Op::Close => {
+                crate::descriptor::host::clear_list_memo(std::ptr::from_ref(list) as usize);
+                list.close();
+            }
+            Op::Other(f) => f(list, state),
+        }
+    }
+}
+
+/// Pushes an inline [`Op`] onto `this`'s deferred recording queue, or runs it
+/// immediately when `LARP_DEFER_RECORD` is off.
+#[inline]
+fn push_op(this: This, op: Op) {
+    if !crate::perf_flags::defer_record() {
+        return with_state_now(this, |list, state| op.run(list, state));
+    }
+    if host_list_raw(this).is_none() {
+        return;
+    }
+    // SAFETY: the title passes one of our lists.
+    let queued = unsafe { &(*this.cast::<List>()).queued };
+    let len = queued.push(op);
+    if crate::perf_flags::defer_worker() {
+        workers::schedule(this);
+        // Backpressure: a title thread that records faster than the workers
+        // run its list stops and runs the queue itself (counted by this
+        // line in the "list queues" report), so a queue never holds more
+        // than `QUEUE_LIMIT` commands.
+        if len >= QUEUE_LIMIT {
+            drain(this);
+        }
+    } else if !crate::perf_flags::defer_lazy() || len >= QUEUE_LIMIT {
+        drain(this);
+    }
+}
 
 /// A value of the title's that a queued command carries as it is, unread
 /// until the command runs: an object handle of the layer's own (a pipeline,
@@ -202,21 +401,7 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     if host_list_raw(this).is_none() {
         return;
     }
-    // SAFETY: the title passes one of our lists.
-    let queued = unsafe { &(*this.cast::<List>()).queued };
-    let len = queued.push(Box::new(f));
-    if crate::perf_flags::defer_worker() {
-        workers::schedule(this);
-        // Backpressure: a title thread that records faster than the workers
-        // run its list stops and runs the queue itself (counted by this
-        // line in the "list queues" report), so a queue never holds more
-        // than `QUEUE_LIMIT` commands.
-        if len >= QUEUE_LIMIT {
-            drain(this);
-        }
-    } else if !crate::perf_flags::defer_lazy() || len >= QUEUE_LIMIT {
-        drain(this);
-    }
+    push_op(this, Op::Other(Box::new(f)));
 }
 
 /// The most commands a list's queue holds before the recording thread runs
@@ -230,43 +415,53 @@ pub(crate) const QUEUE_LIMIT: usize = 16 * 1024;
 /// avoids repeated `Vec` growth reallocations on every worker drain.
 pub(crate) struct Queue<T> {
     items: std::sync::Mutex<(Vec<T>, Vec<T>)>,
+    has_items: std::sync::atomic::AtomicBool,
 }
 
 impl<T> Default for Queue<T> {
     fn default() -> Self {
-        Queue { items: std::sync::Mutex::new((Vec::new(), Vec::new())) }
+        Queue {
+            items: std::sync::Mutex::new((Vec::new(), Vec::new())),
+            has_items: std::sync::atomic::AtomicBool::new(false),
+        }
     }
 }
 
 impl<T> Queue<T> {
+    /// Hint: true when no items are currently waiting in `items.0`.
+    /// Callers needing completion synchronization MUST still call [`Queue::run`]
+    /// so they wait for any runner currently holding `state`.
+    #[inline]
+    pub(crate) fn is_empty_fast(&self) -> bool {
+        !self.has_items.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Queues `item`; the queue's length after it.
     pub(crate) fn push(&self, item: T) -> usize {
         let len = {
             let mut g = self.items.lock().unwrap_or_else(|e| e.into_inner());
             g.0.push(item);
+            if g.0.len() == 1 {
+                self.has_items.store(true, std::sync::atomic::Ordering::Release);
+            }
             g.0.len()
         };
         stats::queued(len);
         len
     }
 
-    /// Runs what is queued, batch by batch, holding `state` throughout: a
-    /// batch taken by one runner never passes another's. `run` gets each
-    /// batch and says whether to go on (a batch it refuses is dropped).
-    /// Whether `state` was held by another runner when asked, and how many
-    /// items this call ran.
-    pub(crate) fn run<S>(&self, state: &std::sync::Mutex<S>, mut run: impl FnMut(&mut S, &mut Vec<T>) -> bool) -> (bool, usize) {
-        let (mut state, blocked) = match state.try_lock() {
-            Ok(s) => (s, false),
-            Err(std::sync::TryLockError::Poisoned(e)) => (e.into_inner(), false),
-            Err(std::sync::TryLockError::WouldBlock) => (state.lock().unwrap_or_else(|e| e.into_inner()), true),
-        };
+    fn drain_with_guard<S>(
+        &self,
+        mut state: std::sync::MutexGuard<'_, S>,
+        mut run: impl FnMut(&mut S, &mut Vec<T>) -> bool,
+    ) -> usize {
         let mut ran = 0;
         let mut batch: Vec<T> = Vec::new();
         loop {
             {
                 let mut g = self.items.lock().unwrap_or_else(|e| e.into_inner());
                 if g.0.is_empty() {
+                    self.has_items.store(false, std::sync::atomic::Ordering::Release);
                     if batch.capacity() > g.1.capacity() {
                         if batch.capacity() > 4096 {
                             batch.shrink_to(1024);
@@ -279,6 +474,7 @@ impl<T> Queue<T> {
                     batch = std::mem::take(&mut g.1);
                 }
                 std::mem::swap(&mut g.0, &mut batch);
+                self.has_items.store(false, std::sync::atomic::Ordering::Release);
             }
             ran += batch.len();
             let cont = run(&mut state, &mut batch);
@@ -294,7 +490,33 @@ impl<T> Queue<T> {
                 break;
             }
         }
+        ran
+    }
+
+    /// Runs what is queued, batch by batch, holding `state` throughout: a
+    /// batch taken by one runner never passes another's. `run` gets each
+    /// batch and says whether to go on (a batch it refuses is dropped).
+    /// Whether `state` was held by another runner when asked, and how many
+    /// items this call ran.
+    pub(crate) fn run<S>(&self, state: &std::sync::Mutex<S>, run: impl FnMut(&mut S, &mut Vec<T>) -> bool) -> (bool, usize) {
+        let (state, blocked) = match state.try_lock() {
+            Ok(s) => (s, false),
+            Err(std::sync::TryLockError::Poisoned(e)) => (e.into_inner(), false),
+            Err(std::sync::TryLockError::WouldBlock) => (state.lock().unwrap_or_else(|e| e.into_inner()), true),
+        };
+        let ran = self.drain_with_guard(state, run);
         (blocked, ran)
+    }
+
+    /// Like [`Queue::run`], but returns `None` immediately if another runner
+    /// currently holds `state` (used for cooperative submit-path draining).
+    pub(crate) fn try_run<S>(&self, state: &std::sync::Mutex<S>, run: impl FnMut(&mut S, &mut Vec<T>) -> bool) -> Option<usize> {
+        let state = match state.try_lock() {
+            Ok(s) => s,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        Some(self.drain_with_guard(state, run))
     }
 }
 
@@ -441,6 +663,44 @@ mod workers {
         }
     }
 
+    /// `this` is about to be submitted (`ExecuteCommandLists`): move it to the
+    /// front of the worker queue ahead of future-frame lists and wake an idle
+    /// worker immediately.
+    pub(super) fn schedule_urgent(this: This) {
+        // SAFETY: the title passes one of our lists.
+        let list = unsafe { &*this.cast::<List>() };
+        if list.queued.is_empty_fast() {
+            return;
+        }
+        let pool = pool();
+        if !list.scheduled.swap(true, AcqRel) {
+            crate::object::add_ref(this);
+            let wake = {
+                let mut state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.lists.push_front(this as usize);
+                state.idle > 0
+            };
+            if wake {
+                pool.wake.notify_one();
+            }
+        } else {
+            let wake = {
+                let mut state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(pos) = state.lists.iter().position(|&p| p == this as usize)
+                    && pos > 0
+                {
+                    if let Some(item) = state.lists.remove(pos) {
+                        state.lists.push_front(item);
+                    }
+                }
+                state.idle > 0
+            };
+            if wake {
+                pool.wake.notify_one();
+            }
+        }
+    }
+
     fn run() {
         larp_tracy::title_thread_name("larp: list worker");
         #[cfg(windows)]
@@ -509,11 +769,43 @@ fn run_queue(this: This, timed: bool) -> Option<(bool, usize)> {
     let (blocked, ran) = title.queued.run(&title.state, |state, ops| {
         let Some(list) = host_list_raw(this) else { return false };
         for op in ops.drain(..) {
-            op(list, state);
+            op.run(list, state);
         }
         true
     });
     (timed && (blocked || ran != 0)).then_some((blocked, ran))
+}
+
+/// Before `ExecuteCommandLists` checks/detaches `lists`: boost every still-queued
+/// list in the submission to the front of the worker deque so idle workers drain
+/// them ahead of future-frame lists, and cooperatively drain any uncontended list
+/// on the submit thread instead of blocking serially behind the first in-flight list.
+pub(crate) fn prepare_submit(lists: &[This]) {
+    if !crate::perf_flags::defer_worker() || lists.len() <= 1 {
+        return;
+    }
+    for &this in lists.iter().rev() {
+        if !this.is_null() {
+            workers::schedule_urgent(this);
+        }
+    }
+    for &this in lists {
+        if this.is_null() {
+            continue;
+        }
+        // SAFETY: the title passes closed lists of ours.
+        let title = unsafe { &*this.cast::<List>() };
+        if title.queued.is_empty_fast() {
+            continue;
+        }
+        let _ = title.queued.try_run(&title.state, |state, ops| {
+            let Some(list) = host_list_raw(this) else { return false };
+            for op in ops.drain(..) {
+                op.run(list, state);
+            }
+            true
+        });
+    }
 }
 
 /// Where the title's threads wait for the queue of a list (workers on):
@@ -958,6 +1250,7 @@ fn cut_with(
 /// has named yet counts when its flight has run, later than its place,
 /// never earlier.
 static WAITED: std::sync::Mutex<Option<std::collections::HashSet<u64>>> = std::sync::Mutex::new(None);
+static WAITED_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Notes the memory `wait` reads ([`WAITED`]).
 fn waited_at(wait: &ValueWait) {
@@ -970,11 +1263,15 @@ fn waited_at(wait: &ValueWait) {
     for word in (address as u64 & !7..address as u64 + bytes as u64).step_by(8) {
         words.insert(word);
     }
+    WAITED_ANY.store(true, std::sync::atomic::Ordering::Release);
 }
 
 /// Whether a value wait has named any of the `bytes` at `address`
 /// ([`WAITED`]).
 fn waited(address: u64, bytes: usize) -> bool {
+    if !WAITED_ANY.load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
     let waited = WAITED.lock().unwrap_or_else(|e| e.into_inner());
     let Some(words) = waited.as_ref() else {
         return false;
@@ -1397,10 +1694,7 @@ extern "system" fn close(this: This) -> HRESULT {
     let _zone = larp_tracy::zone!("list: close");
     if crate::perf_flags::defer_worker() {
         // Queued: the submission runs what is left ([`detach`]).
-        with_state(this, |host, _| {
-            crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
-            host.close();
-        });
+        push_op(this, Op::Close);
     } else if let Some(host) = host_list(this) {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.close();
@@ -1827,8 +2121,13 @@ extern "system" fn copy_buffer_region(
     if crate::perf_flags::defer_record() {
         // Handles and numbers only: through the queue.
         keep(this, &[dst, src]);
-        let (dst, src) = (dst as usize, src as usize);
-        with_state(this, move |list, _| copy_buffer_region_on(list, dst as This, dst_offset, src as This, src_offset, len));
+        push_op(this, Op::CopyBufferRegion {
+            dst: dst as usize,
+            dst_offset,
+            src: src as usize,
+            src_offset,
+            len,
+        });
     } else if let Some(list) = host_list(this) {
         copy_buffer_region_on(list, dst, dst_offset, src, src_offset, len);
     }
@@ -1862,8 +2161,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
     let _zone = larp_tracy::zone_fine!("list: copy resource");
     if crate::perf_flags::defer_record() {
         keep(this, &[dst, src]);
-        let (dst, src) = (dst as usize, src as usize);
-        with_state(this, move |list, _| copy_resource_on(list, dst as This, src as This));
+        push_op(this, Op::CopyResource { dst: dst as usize, src: src as usize });
     } else if let Some(list) = host_list(this) {
         copy_resource_on(list, dst, src);
     }
@@ -2588,16 +2886,28 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 }
 
 /// `BeginQuery(heap, type, index)`: an occlusion query runs on the host
-/// (`crate::query`).
+/// (`crate::query`). Queued inline when deferred recording is active so
+/// occlusion queries do not force synchronous `drain()` stalls on title
+/// recording threads.
 extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
-    if let Some(host) = host_list(this) {
+    if crate::perf_flags::defer_record() && host_list_raw(this).is_some() {
+        if kind == crate::query::OCCLUSION {
+            keep(this, &[heap]);
+        }
+        push_op(this, Op::BeginQuery { heap: heap as usize, kind, index });
+    } else if let Some(host) = host_list(this) {
         crate::query::begin(host, heap, kind, index);
     }
 }
 
 /// `EndQuery(heap, type, index)`, likewise.
 extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
-    if let Some(host) = host_list(this) {
+    if crate::perf_flags::defer_record() && host_list_raw(this).is_some() {
+        if kind == crate::query::OCCLUSION {
+            keep(this, &[heap]);
+        }
+        push_op(this, Op::EndQuery { heap: heap as usize, kind, index });
+    } else if let Some(host) = host_list(this) {
         crate::query::end(host, heap, kind, index);
     }
 }
@@ -2678,8 +2988,7 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
     let _zone = larp_tracy::zone_fine!("list: set pipeline");
     crate::pipeline::bound(pipeline);
     keep(this, &[pipeline]);
-    let pipeline = Carried(pipeline);
-    with_state(this, move |_, state| state.set_pipeline(pipeline.take()));
+    push_op(this, Op::SetPipeline(pipeline as usize));
 }
 
 /// Pipeline syncs `(flags, control, address, size)`: the cache
@@ -2747,7 +3056,7 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
     // Moving the vector keeps its heap block where it is.
     uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
     let address = at as u64;
-    with_state(this, move |_, s| s.upload_block(address, size));
+    push_op(this, Op::UploadBlock { address, size });
     at
 }
 
@@ -2759,7 +3068,7 @@ extern "system" fn ignored_state(_: This) {}
 /// The title's draw state (decision 0007, step 3), kept for its draws or
 /// set on the host list at once. Without a host GPU these do nothing.
 mod state {
-    use super::{This, with_state};
+    use super::{Op, This, push_op, with_state};
     use crate::draw::{IndexView, VertexView};
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
@@ -2774,7 +3083,7 @@ mod state {
     }
 
     pub(super) extern "system" fn topology(this: This, topology: u32) {
-        with_state(this, move |list, s| s.set_topology(list, topology));
+        push_op(this, Op::SetTopology(topology));
     }
     pub(super) extern "system" fn viewports(
         this: This,
@@ -2783,26 +3092,36 @@ mod state {
     ) {
         // (Through the draw state, which keeps them for the host list
         // that continues this one after a cut: `State::replay`.)
-        let viewports = items(viewports, count).to_vec();
+        let slice = items(viewports, count);
+        if let [single] = slice {
+            push_op(this, Op::SetViewport1(*single));
+            return;
+        }
+        let viewports = slice.to_vec();
         with_state(this, move |list, s| s.set_viewports(list, &viewports));
     }
     pub(super) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
-        let rects = items(rects, count).to_vec();
+        let slice = items(rects, count);
+        if let [single] = slice {
+            push_op(this, Op::SetScissor1(*single));
+            return;
+        }
+        let rects = slice.to_vec();
         with_state(this, move |list, s| s.set_scissors(list, &rects));
     }
     pub(super) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
         // SAFETY: the title passes four floats or null.
         let factor = unsafe { factor.as_ref() }.copied();
-        with_state(this, move |list, s| s.set_blend_factor(list, factor.as_ref()));
+        push_op(this, Op::SetBlendFactor(factor));
     }
     pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
-        with_state(this, move |list, s| s.set_stencil_ref(list, reference));
+        push_op(this, Op::SetStencilRef(reference));
     }
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
-        with_state(this, move |list, s| s.set_depth_bounds(list, min, max));
+        push_op(this, Op::SetDepthBounds(min, max));
     }
     pub(super) extern "system" fn quad_mask(this: This, mask: u64) {
-        with_state(this, move |_, s| s.set_quad_mask(mask));
+        push_op(this, Op::SetQuadMask(mask));
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
         let heaps = items(heaps, count).to_vec();
@@ -2814,18 +3133,18 @@ mod state {
         let _zone = larp_tracy::zone_fine!("list: table");
         // The thread's fill note, taken as the title binds (a queued
         // command may run after the thread's next fill).
-        let noted = crate::tablefill::noted(handle);
-        with_state(this, move |_, s| s.set_table(true, slot, handle, noted));
+        let noted = crate::tablefill::noted(handle).unwrap_or(0);
+        push_op(this, Op::SetTable { handle, noted, slot, compute: true });
     }
     pub(super) extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
         let _zone = larp_tracy::zone_fine!("list: table");
         // The thread's fill note, taken as the title binds (a queued
         // command may run after the thread's next fill).
-        let noted = crate::tablefill::noted(handle);
-        with_state(this, move |_, s| s.set_table(false, slot, handle, noted));
+        let noted = crate::tablefill::noted(handle).unwrap_or(0);
+        push_op(this, Op::SetTable { handle, noted, slot, compute: false });
     }
     pub(super) extern "system" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
-        with_state(this, move |_, s| s.set_constants(true, slot, &[value], offset));
+        push_op(this, Op::SetConstant1 { slot, value, offset, compute: true });
     }
     pub(super) extern "system" fn graphics_constant(
         this: This,
@@ -2833,7 +3152,28 @@ mod state {
         value: u32,
         offset: u32,
     ) {
-        with_state(this, move |_, s| s.set_constants(false, slot, &[value], offset));
+        push_op(this, Op::SetConstant1 { slot, value, offset, compute: false });
+    }
+    #[inline]
+    fn push_constants(this: This, compute: bool, slot: u32, slice: &[u32], offset: u32) {
+        if slice.len() <= 8 {
+            let mut values = [0u32; 8];
+            values[..slice.len()].copy_from_slice(slice);
+            push_op(this, Op::SetConstantsInline {
+                values,
+                slot,
+                offset,
+                len: slice.len() as u8,
+                compute,
+            });
+        } else {
+            push_op(this, Op::SetConstantsBox {
+                values: slice.into(),
+                slot,
+                offset,
+                compute,
+            });
+        }
     }
     pub(super) extern "system" fn compute_constants(
         this: This,
@@ -2843,8 +3183,7 @@ mod state {
         offset: u32,
     ) {
         let _zone = larp_tracy::zone_fine!("list: constants");
-        let values = items(values, count).to_vec();
-        with_state(this, move |_, s| s.set_constants(true, slot, &values, offset));
+        push_constants(this, true, slot, items(values, count), offset);
     }
     pub(super) extern "system" fn graphics_constants(
         this: This,
@@ -2854,21 +3193,20 @@ mod state {
         offset: u32,
     ) {
         let _zone = larp_tracy::zone_fine!("list: constants");
-        let values = items(values, count).to_vec();
-        with_state(this, move |_, s| s.set_constants(false, slot, &values, offset));
+        push_constants(this, false, slot, items(values, count), offset);
     }
     /// Root constant buffer, shader resource and unordered access views.
     pub(super) extern "system" fn compute_view(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         #[cfg(feature = "diagnostics")]
         crate::writers::view(true, slot, address, false);
-        with_state(this, move |_, s| s.set_view(true, slot, address, 0));
+        push_op(this, Op::SetView { address, size: 0, slot, compute: true });
     }
     pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         #[cfg(feature = "diagnostics")]
         crate::writers::view(false, slot, address, false);
-        with_state(this, move |_, s| s.set_view(false, slot, address, 0));
+        push_op(this, Op::SetView { address, size: 0, slot, compute: false });
     }
     /// The size the engine's setter stored for a root view bound now on
     /// this thread (`crate::rootsize::bound`; 0: none, and always 0 on a
@@ -2891,28 +3229,28 @@ mod state {
     pub(super) extern "system" fn compute_srv(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(true, false, slot, address);
-        with_state(this, move |_, s| s.set_view(true, slot, address, size));
+        push_op(this, Op::SetView { address, size, slot, compute: true });
     }
     pub(super) extern "system" fn graphics_srv(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(false, false, slot, address);
-        with_state(this, move |_, s| s.set_view(false, slot, address, size));
+        push_op(this, Op::SetView { address, size, slot, compute: false });
     }
     pub(super) extern "system" fn compute_uav(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(true, true, slot, address);
-        with_state(this, move |_, s| s.set_view(true, slot, address, size));
+        push_op(this, Op::SetView { address, size, slot, compute: true });
     }
     pub(super) extern "system" fn graphics_uav(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(false, true, slot, address);
-        with_state(this, move |_, s| s.set_view(false, slot, address, size));
+        push_op(this, Op::SetView { address, size, slot, compute: false });
     }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
         let _zone = larp_tracy::zone_fine!("list: index buffer");
         // SAFETY: the title passes a view or null.
         let view = unsafe { view.as_ref() }.copied();
-        with_state(this, move |_, s| s.set_index_buffer(view.as_ref()));
+        push_op(this, Op::SetIndexBuffer(view));
     }
     pub(super) extern "system" fn vertex_buffers(
         this: This,
@@ -2921,11 +3259,17 @@ mod state {
         views: *const VertexView,
     ) {
         let _zone = larp_tracy::zone_fine!("list: vertex buffers");
-        let views = (!views.is_null()).then(|| items(views, count).to_vec());
-        with_state(this, move |_, s| match &views {
-            None => s.clear_vertex_buffers(start, count),
-            Some(views) => s.set_vertex_buffers(start, views),
-        });
+        if views.is_null() {
+            push_op(this, Op::ClearVertexBuffers { start, count });
+            return;
+        }
+        let slice = items(views, count);
+        if let [single] = slice {
+            push_op(this, Op::SetVertexBuffer1 { view: *single, start });
+            return;
+        }
+        let views = slice.to_vec();
+        with_state(this, move |_, s| s.set_vertex_buffers(start, &views));
     }
     /// `(count, handles, one range, depth)`: with one range, the handles
     /// follow the first at the render target view size (128 bytes).
@@ -2971,6 +3315,16 @@ mod state {
         };
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
+        if handles.len() <= 4 {
+            let mut inline = [0u64; 4];
+            inline[..handles.len()].copy_from_slice(handles);
+            push_op(this, Op::SetTargetsInline {
+                handles: inline,
+                depth,
+                count: handles.len() as u8,
+            });
+            return;
+        }
         let handles = handles.to_vec();
         with_state(this, move |list, s| s.set_targets(list, &handles, depth));
     }
@@ -2983,19 +3337,17 @@ mod state {
     ) {
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
-        with_state(this, move |list, s| {
-            s.draw(list, vertices, instances, first, first_instance)
-        });
+        push_op(this, Op::Draw { vertices, instances, first, first_instance });
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         let _zone = larp_tracy::zone_fine!("list: dispatch");
         super::count_dispatch();
-        with_state(this, move |list, s| s.dispatch(list, x, y, z, false));
+        push_op(this, Op::Dispatch { x, y, z, threads: false });
     }
     /// `DispatchX`; `threads`: x, y and z count threads.
     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
         super::count_dispatch();
-        with_state(this, move |list, s| s.dispatch(list, x, y, z, threads));
+        push_op(this, Op::Dispatch { x, y, z, threads });
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
@@ -3006,7 +3358,7 @@ mod state {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
         }
-        with_state(this, move |list, s| s.dispatch_mesh(list, x));
+        push_op(this, Op::DispatchMesh(x));
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
     /// shortcut: dispatches whose group count is in GPU memory (indirect)
@@ -3025,7 +3377,7 @@ mod state {
             ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
             return;
         }
-        with_state(this, move |list, s| s.dispatch_mesh(list, x));
+        push_op(this, Op::DispatchMesh(x));
     }
     pub(super) extern "system" fn draw_indexed(
         this: This,
@@ -3037,9 +3389,7 @@ mod state {
     ) {
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
-        with_state(this, move |list, s| {
-            s.draw_indexed(list, indices, instances, first, base, first_instance)
-        });
+        push_op(this, Op::DrawIndexed { indices, instances, first, base, first_instance });
     }
 }
 
@@ -3431,7 +3781,7 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
         return;
     }
     if crate::perf_flags::defer_record() && host_list_raw(this).is_some() {
-        with_state(this, move |list, _| defer_write_on(list, address, what, bytes));
+        push_op(this, Op::DeferWrite { address, what, bytes });
         return;
     }
     if let Some(list) = host_list(this) {
@@ -4071,6 +4421,29 @@ mod queue_tests {
         // Nothing left to let go, also when the list is freed.
         drop(kept);
         assert_eq!(RELEASES.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn queue_try_run_skips_contended_state_and_tracks_empty_hint() {
+        let queue = Queue::<u32>::default();
+        let state = Mutex::new(Vec::new());
+        assert!(queue.is_empty_fast());
+        queue.push(10);
+        queue.push(20);
+        assert!(!queue.is_empty_fast());
+        // While another runner holds `state`, `try_run` returns `None` immediately.
+        let held = state.lock().unwrap();
+        assert_eq!(queue.try_run(&state, |_, _| true), None);
+        assert!(!queue.is_empty_fast());
+        drop(held);
+        // Once uncontended, `try_run` drains all queued items in order and clears hint.
+        let ran = queue.try_run(&state, |s, items| {
+            s.extend(items.drain(..));
+            true
+        });
+        assert_eq!(ran, Some(2));
+        assert!(queue.is_empty_fast());
+        assert_eq!(*state.lock().unwrap(), [10, 20]);
     }
 }
 
