@@ -2669,6 +2669,12 @@ fn anchor_wait_cap(interval: Duration, each: u32) -> Duration {
     slot.saturating_sub(margin)
 }
 
+thread_local! {
+    /// Whether this thread is the pacer's (used so only the title's thread
+    /// leaves its present owed to the pacer).
+    static PACING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Presents our picture in `swap_chain`'s current buffer.
 fn present_to(swap_chain: &IDXGISwapChain3) {
     let _zone = larp_tracy::zone!("frame generation: swap chain Present");
@@ -2680,6 +2686,7 @@ fn present_to(swap_chain: &IDXGISwapChain3) {
 /// The thread that shows the pictures that wait, each at its time, and
 /// presents what the title's thread owes ([`Owed`]) with the lock let go.
 fn pacer() {
+    PACING.with(|p| p.set(true));
     crate::host::frame_thread();
     let Some(host) = crate::host::host() else { return };
     let mut presenting = held(&PRESENTING);
