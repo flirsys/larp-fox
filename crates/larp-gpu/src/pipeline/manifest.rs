@@ -48,7 +48,7 @@ const RECORD: usize = 32;
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, UI/display/input settings, logging, diagnostics and this switch itself.
-const RUNTIME_ONLY: [&str; 68] = [
+const RUNTIME_ONLY: [&str; 69] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -103,6 +103,7 @@ const RUNTIME_ONLY: [&str; 68] = [
     "LARP_ALIAS_RESIDENCY_HIGH",
     "LARP_PRESENT_QUEUE",
     "LARP_FG_PACE_SHORT",
+    "LARP_FG_ASYNC_EVAL",
     "LARP_DLSS_BIAS_MASK",
     "LARP_DLSS_CROP_PADDING",
     "LARP_MIP_BIAS",

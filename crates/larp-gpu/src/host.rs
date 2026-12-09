@@ -2290,6 +2290,9 @@ static STEPS_SUB_US: [std::sync::atomic::AtomicU64; 3] =
 /// Sub-stage breakdown inside `mips_send`: `[take, tex, rec, remake]` (us).
 static MIPS_SUB_US: [std::sync::atomic::AtomicU64; 4] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// Sub-stage breakdown inside `HostList::record_behind`: `[calls, open_us, rec_us, close_us]`.
+static BEHIND_SUB_US: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// After submissions: shader-written ranges compared and copied back into
 /// title memory (microseconds, bytes that differed), since the last
@@ -2578,13 +2581,9 @@ fn card_clock_line(frames: f64, ms: f64) -> Option<f64> {
         return None;
     }
     let busy = if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 };
-    tracing::debug!(
-        "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
-         {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest while the title \
-         had not submitted; the submitting thread stood waiting for the card {stood:.1} ms; both host queues had \
-         something of ours to run, neither standing at a wait for the other, {both:.1} ms; standing at a wait for \
-         the other queue: the graphics queue {graphics:.1} ms, the compute queue {compute:.1} ms",
-        busy
+    let title_idle = (idle - behind).max(0.0);
+    tracing::info!(
+        "  card clock (ms/frame): idle={idle:.1} (behind_us={behind:.1} title={title_idle:.1}) stood={stood:.1} both={both:.1} wait[gfx={graphics:.1} cmp={compute:.1}] ({busy:.0}% busy)"
     );
     Some(busy)
 }
@@ -4018,6 +4017,9 @@ pub(crate) struct HostList {
     /// True after [`HostList::note_readback`] recorded a readback buffer write,
     /// so [`HostList::for_each_readback_write`] skips locking `deferred` in O(1).
     has_readback: std::sync::atomic::AtomicBool,
+    /// True after [`HostList::note_open_use`] recorded an open buffer-object use,
+    /// so [`HostList::take_open_uses`] skips locking `deferred` in O(1).
+    has_open_uses: std::sync::atomic::AtomicBool,
     /// True for title-owned command lists created by `crate::list`; false for
     /// internal layer lists (`present`, `rt`, `capture`, `passrec`), which
     /// record commands directly onto the host list without touching `deferred`.
@@ -8920,6 +8922,7 @@ impl Host {
                 has_gpu_write: std::sync::atomic::AtomicBool::new(false),
                 has_wrote: std::sync::atomic::AtomicBool::new(false),
                 has_readback: std::sync::atomic::AtomicBool::new(false),
+                has_open_uses: std::sync::atomic::AtomicBool::new(false),
                 title: false,
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 twins: Mutex::default(),
@@ -13983,6 +13986,7 @@ impl HostList {
         self.has_gpu_write.store(false, Ordering::Relaxed);
         self.has_wrote.store(false, Ordering::Relaxed);
         self.has_readback.store(false, Ordering::Relaxed);
+        self.has_open_uses.store(false, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.pass_state.store(PASS_STATE_NONE, Ordering::Relaxed);
@@ -14925,13 +14929,21 @@ impl HostList {
                 Some((list, list7))
             })
             .as_ref()?;
+        let t0 = std::time::Instant::now();
         // SAFETY: as above; the caller records commands on live objects.
         let recorded = unsafe {
             self.open_side(LEASE_BEHIND, list).and_then(|()| {
+                let t1 = std::time::Instant::now();
+                BEHIND_SUB_US[1].fetch_add((t1 - t0).as_micros() as u64, Ordering::Relaxed);
                 crate::cardzones::layer(list, false, "layer: copies back behind the lists");
                 record(list, list7);
                 crate::cardzones::layer_close(list);
-                list.Close()
+                let t2 = std::time::Instant::now();
+                BEHIND_SUB_US[2].fetch_add((t2 - t1).as_micros() as u64, Ordering::Relaxed);
+                let res = list.Close();
+                BEHIND_SUB_US[3].fetch_add(t2.elapsed().as_micros() as u64, Ordering::Relaxed);
+                BEHIND_SUB_US[0].fetch_add(1, Ordering::Relaxed);
+                res
             })
         };
         if let Err(e) = recorded {
@@ -15281,6 +15293,7 @@ impl HostList {
     /// write lock on it is open: noted once per object, and counted.
     /// Whether this was the list's first such use of it.
     pub(crate) fn note_open_use(&self, object: &std::sync::Arc<crate::bufobj::Object>) -> bool {
+        self.has_open_uses.store(true, Ordering::Relaxed);
         let mut d = self.deferred();
         if d.open_uses.iter().any(|o| std::sync::Arc::ptr_eq(o, object)) {
             return false;
@@ -15303,6 +15316,9 @@ impl HostList {
     /// The buffer objects noted by [`HostList::note_open_use`] since the
     /// reset, taken (at the list's submission).
     pub(crate) fn take_open_uses(&self) -> Vec<std::sync::Arc<crate::bufobj::Object>> {
+        if !self.has_open_uses.swap(false, Ordering::Relaxed) {
+            return Vec::new();
+        }
         std::mem::take(&mut self.deferred().open_uses)
     }
 
@@ -17225,6 +17241,7 @@ impl Meter {
             let st_raw = [0, 1, 2].map(|i| STEPS_SUB_US[i].swap(0, Ordering::Relaxed));
             let bk_raw = crate::copyback::take_sub_us();
             let ms_raw = [0, 1, 2, 3].map(|i| MIPS_SUB_US[i].swap(0, Ordering::Relaxed));
+            let bh_raw = [0, 1, 2, 3].map(|i| BEHIND_SUB_US[i].swap(0, Ordering::Relaxed));
             if ps_raw.iter().any(|&v| v > 0) {
                 let lf = line_frames.max(1.0);
                 let denom = 1000.0 * lf;
@@ -17236,9 +17253,13 @@ impl Meter {
                 let st = st_raw.map(|v| v as f64 / denom);
                 let bk = bk_raw.map(|v| v as f64 / denom);
                 let ms = ms_raw.map(|v| v as f64 / denom);
+                let bh_n = bh_raw[0] as f64 / lf;
+                let bh_o = bh_raw[1] as f64 / denom;
+                let bh_r = bh_raw[2] as f64 / denom;
+                let bh_c = bh_raw[3] as f64 / denom;
                 tracing::info!(
-                    "  prep stages (ms/frame): ask={:.2} steps={:.2} (def={:.2} prel={:.2} back={:.2}[w={:.2} c={:.2} r={:.2}]) flush={:.2} snap={:.2} tex={:.2} small={:.2} sparse={:.2} card={:.2} | tex[mips={:.2} (take={:.2} tex={:.2} rec={:.2} rem={:.2}) take={:.2} drain={:.2} due={:.2} linger={:.2}] | small[sent_obj={:.2} take_heap={:.2} copy_send={:.2} readback={:.2} sig={:.2}] | copy[in={:.0} out={:.0} (h={:.0} o={:.0} t={:.0} p={:.0}) lists={:.1} prep={:.2} open={:.2} rec={:.2} exec={:.2} retire={:.2}]",
-                    ps[0], ps[1], st[0], st[1], st[2], bk[0], bk[1], bk[2], ps[2], ps[3], ps[4], ps[5], ps[6], ps[7],
+                    "  prep stages (ms/frame): ask={:.2} steps={:.2} (def={:.2} prel={:.2} back={:.2}[w={:.2} c={:.2} r={:.2} (n={:.1} o={:.2} rec={:.2} cl={:.2})]) flush={:.2} snap={:.2} tex={:.2} small={:.2} sparse={:.2} card={:.2} | tex[mips={:.2} (take={:.2} tex={:.2} rec={:.2} rem={:.2}) take={:.2} drain={:.2} due={:.2} linger={:.2}] | small[sent_obj={:.2} take_heap={:.2} copy_send={:.2} readback={:.2} sig={:.2}] | copy[in={:.0} out={:.0} (h={:.0} o={:.0} t={:.0} p={:.0}) lists={:.1} prep={:.2} open={:.2} rec={:.2} exec={:.2} retire={:.2}]",
+                    ps[0], ps[1], st[0], st[1], st[2], bk[0], bk[1], bk[2], bh_n, bh_o, bh_r, bh_c, ps[2], ps[3], ps[4], ps[5], ps[6], ps[7],
                     ts[0], ms[0], ms[1], ms[2], ms[3], ts[1], ts[2], ts[3], ts[4],
                     ss[0], ss[1], ss[2], ss[3], ss[4],
                     cn[0], cn[1], cn[3], cn[4], cn[5], cn[6], cn[2], cs[0], cs[1], cs[2], cs[3], cs[4],
@@ -19726,6 +19747,12 @@ static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize
 /// Whether the swap chain was made on the present queue ([`Host::present_queue`]).
 static ON_PRESENT_QUEUE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Whether frame generation is submitting onto the dedicated `present_queue`.
+#[inline]
+pub(crate) fn on_present_queue() -> bool {
+    ON_PRESENT_QUEUE.load(Ordering::Acquire)
+}
+
 /// Whether the swap chain is to be made on the present queue (`LARP_PRESENT_QUEUE`, on unless `0`).
 fn present_queue_wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -21778,6 +21805,7 @@ pub(crate) mod pix_test_support {
             has_gpu_write: std::sync::atomic::AtomicBool::new(false),
             has_wrote: std::sync::atomic::AtomicBool::new(false),
             has_readback: std::sync::atomic::AtomicBool::new(false),
+            has_open_uses: std::sync::atomic::AtomicBool::new(false),
             title: false,
             dirty: std::sync::atomic::AtomicBool::new(false),
             twins: Mutex::default(),

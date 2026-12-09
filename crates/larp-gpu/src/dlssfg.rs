@@ -819,7 +819,51 @@ struct Inputs {
     camera: Option<Camera>,
 }
 
-static COPIES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);
+/// 3-slot ring of depth + motion-vector copies so `GRAPHICS` can record the
+/// next frame's upscaler copies concurrently while `present_queue` evaluates
+/// DLSS-G / FSR-FG / MVFG on the previous frame's slot without any hazard.
+const INPUT_COPY_SLOTS: usize = 3;
+
+struct InputCopyRing {
+    slots: [Option<Arc<InputCopies>>; INPUT_COPY_SLOTS],
+    next: usize,
+}
+
+impl InputCopyRing {
+    const fn new() -> Self {
+        Self { slots: [None, None, None], next: 0 }
+    }
+
+    fn clear(&mut self) {
+        for s in &mut self.slots {
+            *s = None;
+        }
+        self.next = 0;
+    }
+
+    #[cfg(test)]
+    fn any_some(&self) -> bool {
+        self.slots.iter().any(Option::is_some)
+    }
+}
+
+static COPIES: Mutex<InputCopyRing> = Mutex::new(InputCopyRing::new());
+
+/// Whether `dlssfg::present` splits the tiny title-texture copy (`reads_title=true`)
+/// from the heavy neural FG evaluation (`reads_title=false`) on `present_queue`,
+/// unblocking `GRAPHICS` in ~0.1 ms so the next frame overlaps with DLSS-G.
+/// Opt-out via `LARP_FG_ASYNC_EVAL=0`.
+fn async_eval_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_FG_ASYNC_EVAL")
+            .map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        if !on {
+            tracing::info!("frame generation: async overlapped evaluation disabled (LARP_FG_ASYNC_EVAL=0)");
+        }
+        on
+    })
+}
 
 /// Inputs by the title list their dispatch was recorded into, until that
 /// list is submitted; and whether there are any.
@@ -882,12 +926,15 @@ pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) 
 }
 
 /// Our copies for a depth and a motion vector texture of the title: the
-/// ones there are if they fit, else new ones.
+/// next ring slot if it fits, else newly created for that slot.
 fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
-    let mut slot = held(&COPIES);
-    if let Some(copies) = slot.as_ref().filter(|c| c.made_for == [depth_key, vectors_key]) {
+    let want = [depth_key, vectors_key];
+    let mut ring = held(&COPIES);
+    let idx = ring.next % INPUT_COPY_SLOTS;
+    ring.next = (idx + 1) % INPUT_COPY_SLOTS;
+    if let Some(copies) = ring.slots[idx].as_ref().filter(|c| c.made_for == want) {
         return Some(copies.clone());
     }
     // As the title's, less what only its own use needs: a copy is written
@@ -900,15 +947,16 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
     let made = Arc::new(InputCopies {
         depth: texture(&like(depth_desc), INPUT_REST)?,
         vectors: texture(&like(vectors_desc), INPUT_REST)?,
-        made_for: [depth_key, vectors_key],
+        made_for: want,
     });
     COPIES_MADE.fetch_add(1, Relaxed);
     tracing::debug!(
+        slot = idx,
         depth = format_args!("{}x{} format {}", depth_key.0, depth_key.1, depth_key.2),
         motion_vectors = format_args!("{}x{} format {}", vectors_key.0, vectors_key.1, vectors_key.2),
         "frame generation: copies of the frame's depth and motion vectors made"
     );
-    *slot = Some(made.clone());
+    ring.slots[idx] = Some(made.clone());
     Some(made)
 }
 
@@ -2035,7 +2083,7 @@ fn forget_inputs() {
         PENDING_ANY.store(false, Relaxed);
     }
     *held(&SUBMITTED) = None;
-    *held(&COPIES) = None;
+    held(&COPIES).clear();
 }
 
 /// Takes up `wanted`, the generator and count asked for, at this present
@@ -2231,36 +2279,43 @@ pub(crate) fn present(
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
-    let ran = p.run(host, CARD_KEPT, true, |list, zones| {
+    // Record the title-texture copy (~0.1 ms) and the neural FG evaluation (~3-5 ms).
+    // When running on the dedicated `present_queue`, split them into two FIFO lists:
+    //   1) `reads_title = true` copies `shown` & `over` into our private textures and
+    //      immediately signals `present_done`, unblocking `GRAPHICS` in ~0.1 ms.
+    //   2) `reads_title = false` evaluates DLSS-G / FSR-FG / MVFG on our private ring
+    //      textures (`pictures`, 3-slot `InputCopyRing`, 4-slot `hudless`) concurrently
+    //      with the next frame on `GRAPHICS`.
+    let copy_title = |list: &ID3D12GraphicsCommandList| unsafe {
+        let (mut read, mut unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
+        for plane in over {
+            let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_COPY_SOURCE);
+            read.extend(there);
+            unread.extend(from);
+        }
+        crate::barriers::record_textures(list, &read);
+        list.ResourceBarrier(&[transition(&pictures.kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+        list.CopyResource(&pictures.kept, &shown.texture);
+        for ((ours, _), plane) in pictures.over.iter().zip(over) {
+            list.ResourceBarrier(&[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            list.CopyResource(ours, &plane.0.texture);
+            list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);
+        }
+        crate::barriers::record_textures(list, &unread);
+        list.ResourceBarrier(&[transition(
+            &pictures.kept,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        )]);
+    };
+    let mut eval_fg = |list: &ID3D12GraphicsCommandList, zones: &crate::cardzones::OwnerLanded| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
             feature = made.clone().flatten();
         }
-        // SAFETY: an open list of ours; the title's textures, read where
-        // the layouts they have hold a copy's read or bracketed to where
-        // one does (`crate::barriers::bracket`); our pictures and copies in
-        // their states of rest, which they are left in.
+        // SAFETY: an open list of ours; only our private textures (`pictures`,
+        // `inputs.copies` from the 3-slot ring, `hudless` from the 4-slot ring).
         unsafe {
-            let (mut read, mut unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
-            for plane in over {
-                let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_COPY_SOURCE);
-                read.extend(there);
-                unread.extend(from);
-            }
-            crate::barriers::record_textures(list, &read);
-            list.ResourceBarrier(&[transition(&pictures.kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
-            list.CopyResource(&pictures.kept, &shown.texture);
-            for ((ours, _), plane) in pictures.over.iter().zip(over) {
-                list.ResourceBarrier(&[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
-                list.CopyResource(ours, &plane.0.texture);
-                list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);
-            }
-            crate::barriers::record_textures(list, &unread);
-            list.ResourceBarrier(&[transition(
-                &pictures.kept,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-            )]);
             if let Some(feature) = &feature {
                 let to_write: Vec<_> = pictures
                     .generated
@@ -2300,10 +2355,6 @@ pub(crate) fn present(
                         }
                     }
                     Of::Fsr(context) => {
-                        // DittoSR's generation ignores the picture without the
-                        // interface its configuration names, and moves all it is
-                        // given: it is given that picture, and the interface is
-                        // put back over its frame, unmoved ([`crate::mvfg::interface`]).
                         let bare = hudless.as_ref().filter(|h| {
                             context.library() == crate::ffx::Library::Ditto && crate::mvfg::interface_ready() && {
                                 let (a, b) = (h.GetDesc(), pictures.kept.GetDesc());
@@ -2376,7 +2427,20 @@ pub(crate) fn present(
             }
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
-    });
+    };
+    let ran = if crate::host::on_present_queue() && async_eval_enabled() {
+        let copied = p.run(host, CARD_KEPT, true, |list, _| {
+            copy_title(list);
+        });
+        copied && p.run(host, CARD_KEPT, false, |list, zones| {
+            eval_fg(list, zones);
+        })
+    } else {
+        p.run(host, CARD_KEPT, true, |list, zones| {
+            copy_title(list);
+            eval_fg(list, zones);
+        })
+    };
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
     match made {
@@ -2769,7 +2833,7 @@ pub(crate) fn seed_inputs_for_test() -> TestInputsGuard {
         PENDING_ANY.store(true, Relaxed);
     }
     *held(&SUBMITTED) = Some(inputs(&copies));
-    *held(&COPIES) = Some(copies);
+    held(&COPIES).slots[0] = Some(copies);
     let identity = [
         [1.0, 0.0, 0.0, 0.0],
         [0.0, 1.0, 0.0, 0.0],
@@ -2798,7 +2862,7 @@ pub(crate) fn input_counts_for_test() -> (usize, bool, bool, bool, bool) {
         held(&PENDING).len(),
         PENDING_ANY.load(Relaxed),
         held(&SUBMITTED).is_some(),
-        held(&COPIES).is_some(),
+        held(&COPIES).any_some(),
         held(&SL_EARLIER).is_some(),
     )
 }

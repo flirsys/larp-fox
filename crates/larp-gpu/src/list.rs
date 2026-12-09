@@ -226,23 +226,26 @@ pub(crate) const QUEUE_LIMIT: usize = 16 * 1024;
 /// A list's queue of commands ([`with_state`]): pushed by the recording
 /// thread, taken whole by whoever runs it, under the list's state lock
 /// ([`Queue::run`]) so batches run in the order they were queued.
+/// Double-buffers its `Vec` allocation via `spare` so steady-state recording
+/// avoids repeated `Vec` growth reallocations on every worker drain.
 pub(crate) struct Queue<T> {
-    items: std::sync::Mutex<Vec<T>>,
+    items: std::sync::Mutex<(Vec<T>, Vec<T>)>,
 }
 
 impl<T> Default for Queue<T> {
     fn default() -> Self {
-        Queue { items: std::sync::Mutex::new(Vec::new()) }
+        Queue { items: std::sync::Mutex::new((Vec::new(), Vec::new())) }
     }
 }
 
 impl<T> Queue<T> {
     /// Queues `item`; the queue's length after it.
     pub(crate) fn push(&self, item: T) -> usize {
-        let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
-        items.push(item);
-        let len = items.len();
-        drop(items);
+        let len = {
+            let mut g = self.items.lock().unwrap_or_else(|e| e.into_inner());
+            g.0.push(item);
+            g.0.len()
+        };
         stats::queued(len);
         len
     }
@@ -252,20 +255,42 @@ impl<T> Queue<T> {
     /// batch and says whether to go on (a batch it refuses is dropped).
     /// Whether `state` was held by another runner when asked, and how many
     /// items this call ran.
-    pub(crate) fn run<S>(&self, state: &std::sync::Mutex<S>, mut run: impl FnMut(&mut S, Vec<T>) -> bool) -> (bool, usize) {
+    pub(crate) fn run<S>(&self, state: &std::sync::Mutex<S>, mut run: impl FnMut(&mut S, &mut Vec<T>) -> bool) -> (bool, usize) {
         let (mut state, blocked) = match state.try_lock() {
             Ok(s) => (s, false),
             Err(std::sync::TryLockError::Poisoned(e)) => (e.into_inner(), false),
             Err(std::sync::TryLockError::WouldBlock) => (state.lock().unwrap_or_else(|e| e.into_inner()), true),
         };
         let mut ran = 0;
+        let mut batch: Vec<T> = Vec::new();
         loop {
-            let items = std::mem::take(&mut *self.items.lock().unwrap_or_else(|e| e.into_inner()));
-            if items.is_empty() {
-                break;
+            {
+                let mut g = self.items.lock().unwrap_or_else(|e| e.into_inner());
+                if g.0.is_empty() {
+                    if batch.capacity() > g.1.capacity() {
+                        if batch.capacity() > 4096 {
+                            batch.shrink_to(1024);
+                        }
+                        g.1 = batch;
+                    }
+                    break;
+                }
+                if batch.capacity() == 0 && g.1.capacity() > 0 {
+                    batch = std::mem::take(&mut g.1);
+                }
+                std::mem::swap(&mut g.0, &mut batch);
             }
-            ran += items.len();
-            if !run(&mut state, items) {
+            ran += batch.len();
+            let cont = run(&mut state, &mut batch);
+            batch.clear();
+            if !cont {
+                let mut g = self.items.lock().unwrap_or_else(|e| e.into_inner());
+                if batch.capacity() > g.1.capacity() {
+                    if batch.capacity() > 4096 {
+                        batch.shrink_to(1024);
+                    }
+                    g.1 = batch;
+                }
                 break;
             }
         }
@@ -336,7 +361,10 @@ mod stats {
     static RUNS: AtomicU64 = AtomicU64::new(0);
 
     pub(super) fn queued(len: usize) {
-        LONGEST.fetch_max(len as u64, Relaxed);
+        let n = len as u64;
+        if n > LONGEST.load(Relaxed) {
+            LONGEST.fetch_max(n, Relaxed);
+        }
     }
 
     pub(super) fn worker_ran(took: std::time::Duration) {
@@ -356,7 +384,7 @@ mod stats {
 mod workers {
     use super::{List, This};
     use std::collections::VecDeque;
-    use std::sync::atomic::Ordering::{AcqRel, Release};
+    use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
     use std::sync::{Condvar, Mutex, OnceLock};
 
     struct PoolState {
@@ -397,7 +425,7 @@ mod workers {
     pub(super) fn schedule(this: This) {
         // SAFETY: the title passes one of our lists.
         let list = unsafe { &*this.cast::<List>() };
-        if list.scheduled.swap(true, AcqRel) {
+        if list.scheduled.load(Acquire) || list.scheduled.swap(true, AcqRel) {
             return;
         }
         // The worker's reference: the list lives until its queue has run.
@@ -480,7 +508,7 @@ fn run_queue(this: This, timed: bool) -> Option<(bool, usize)> {
     let title = unsafe { &*this.cast::<List>() };
     let (blocked, ran) = title.queued.run(&title.state, |state, ops| {
         let Some(list) = host_list_raw(this) else { return false };
-        for op in ops {
+        for op in ops.drain(..) {
             op(list, state);
         }
         true
@@ -3959,7 +3987,7 @@ mod queue_tests {
         let done = Arc::new(AtomicBool::new(false));
         let run = |queue: &Queue<u64>, ran: &Mutex<Vec<u64>>| {
             queue.run(ran, |ran, items| {
-                ran.extend(items);
+                ran.extend(items.drain(..));
                 true
             });
         };
@@ -4004,7 +4032,7 @@ mod queue_tests {
         assert_eq!(queue.run(&state, |_, _| false), (false, 2));
         queue.push(3);
         queue.run(&state, |s, items| {
-            s.extend(items);
+            s.extend(items.drain(..));
             true
         });
         assert_eq!(*state.lock().unwrap(), [3]);
