@@ -7,7 +7,10 @@
 //! sources: each `<16 hex>.<stage>.hlsl` into `<16 hex>.<stage>.dxil` when
 //! that is missing or older than the source or than any include (`*.hlsli`,
 //! `*.h` under `shaders/`); and a `.views` or `.interface` file beside a
-//! source is copied beside the output. Replacements with annotated static
+//! source is copied beside the output. A source with `#ifdef LARP_OPAQUE_RAYS`
+//! is compiled a second time with it defined, into `nvidia-opaque/` (and its
+//! `heap-2097152/`): the build the layer takes on an NVIDIA adapter; a source
+//! without it leaves no such build there. Replacements with annotated static
 //! samplers can generate an `.interface` from their HLSL. A file that
 //! fails, or is misnamed, fails the build.
 //!
@@ -103,6 +106,13 @@ fn dxc() -> PathBuf {
     "dxc".into()
 }
 
+/// Defined for the second build of a source that has `#ifdef LARP_OPAQUE_RAYS`
+/// ([`OPAQUE_RAYS_MARK`]), written to `nvidia-opaque/`: the build the layer
+/// takes on an NVIDIA adapter, whose rays see all geometry as opaque
+/// (`larp_gpu::shader_replace`, #486).
+const OPAQUE_RAYS: &str = "LARP_OPAQUE_RAYS";
+const OPAQUE_RAYS_MARK: &str = "#ifdef LARP_OPAQUE_RAYS";
+
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
 fn compile(
@@ -112,6 +122,7 @@ fn compile(
     profile: &str,
     heap_size: Option<u32>,
     opt_flag: &str,
+    define: Option<&str>,
 ) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
@@ -120,6 +131,9 @@ fn compile(
         // No -validator-version pin: dxc 1.8 (the current Windows SDK) rejects
         // 1.9, and the DXIL it emits is what every existing replacement uses.
         command.arg(format!("-DLARP_VIEW_HEAP_SIZE={size}u"));
+    }
+    if let Some(define) = define {
+        command.arg(format!("-D{define}"));
     }
     let run = command
         .arg(from)
@@ -164,7 +178,7 @@ fn replacements() {
     let mut include = None;
     newest_include(&shaders, &mut include);
     let mut failed: Vec<String> = Vec::new();
-    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str)> = Vec::new();
+    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, Option<&'static str>)> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -195,23 +209,40 @@ fn replacements() {
         }
         let uses_layout = source.lines().any(|line| line.trim() == "#include \"view_heap_layout.hlsli\"");
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
-        let variants: Vec<(PathBuf, Option<u32>, &str)> = [
-            (out.clone(), uses_layout.then_some(1_000_000), "-O3"),
+        let opaque_rays = source.lines().any(|line| line.trim_start().starts_with(OPAQUE_RAYS_MARK));
+        let opaque = [
+            (out.join("nvidia-opaque"), opaque_rays),
+            (out.join("nvidia-opaque").join("heap-2097152"), opaque_rays && uses_layout),
+        ];
+        // A build left there from a source that no longer asks for it would still be taken.
+        for (dir, wanted) in &opaque {
+            let stale = dir.join(format!("{name}.dxil"));
+            if !wanted
+                && stale.is_file()
+                && let Err(e) = std::fs::remove_file(&stale)
+            {
+                failed.push(format!("{}: {e}", stale.display()));
+            }
+        }
+        let variants: Vec<(PathBuf, Option<u32>, &str, Option<&'static str>)> = [
+            (out.clone(), uses_layout.then_some(1_000_000), "-O3", None),
         ]
         .into_iter()
-        .chain(uses_layout.then(|| (out.join("heap-2097152"), Some(2_097_152), "-O3")))
-        .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od")))
+        .chain(uses_layout.then(|| (out.join("heap-2097152"), Some(2_097_152), "-O3", None)))
+        .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od", None)))
         .chain((needs_nvidia_od && uses_layout).then(|| {
-            (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od")
+            (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od", None)
         }))
+        .chain(opaque[0].1.then(|| (opaque[0].0.clone(), uses_layout.then_some(1_000_000), "-O3", Some(OPAQUE_RAYS))))
+        .chain(opaque[1].1.then(|| (opaque[1].0.clone(), Some(2_097_152), "-O3", Some(OPAQUE_RAYS))))
         .collect();
-        for (dir, heap_size, opt_flag) in variants {
+        for (dir, heap_size, opt_flag, define) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
             if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
-            jobs.push((path.as_path(), to, profile, heap_size, opt_flag));
+            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, define));
         }
     }
     if !jobs.is_empty() {
@@ -227,10 +258,10 @@ fn replacements() {
                 scope.spawn(|| {
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&(from, ref to, profile, heap_size, opt_flag)) = jobs.get(index) else {
+                        let Some(&(from, ref to, profile, heap_size, opt_flag, define)) = jobs.get(index) else {
                             break;
                         };
-                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag) {
+                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, define) {
                             compile_failed.lock().unwrap().push((index, e));
                         }
                     }
