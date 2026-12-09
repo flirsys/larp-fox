@@ -142,9 +142,12 @@ impl Pending {
     /// choice is made under the queue's lock, where a first ask queues it
     /// ([`start`]): an ask before the choice is seen by it, and one after
     /// finds the pipeline not queued.
-    fn make(&self) {
+    /// Returns `true` when D3D12 actually created a host pipeline (warming the
+    /// driver's shader cache for its stages), even if the pipeline was released
+    /// immediately after saving its blob.
+    fn make(&self) -> bool {
         if self.made.get().is_some() {
-            return;
+            return true;
         }
         if let Some(why) = left_out(&self.shaders) {
             tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
@@ -152,7 +155,7 @@ impl Pending {
             let (lock, done) = &DONE;
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
             done.notify_all();
-            return;
+            return false;
         }
         let host = || match &self.base {
             None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
@@ -252,8 +255,9 @@ impl Pending {
             let (lock, done) = &DONE;
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
             done.notify_all();
-            return;
+            return false;
         };
+        let compiled_ok = made.is_some();
         if made.is_none() || !self.release_if_unasked(keep_resident) {
             if world && made.is_some() {
                 WORLD_LOAD_KEPT.fetch_add(1, Ordering::Relaxed);
@@ -283,6 +287,7 @@ impl Pending {
                 "pipeline: made after draws or dispatches with it were dropped while it was being made"
             );
         }
+        compiled_ok
     }
 
     /// Leaves a disk-warmed pipeline available to be queued by its first
@@ -1650,7 +1655,29 @@ fn listed() {
             let _ = index.join();
         });
         let with_variant = super::created::quads();
-        let [mut queued, mut fast_skipped, mut variants] = [0u64; 3];
+        let [mut queued, mut fast_skipped, mut variants, mut wave1_primers, mut wave2_siblings] = [0u64; 5];
+        // Two-wave shader-priming preload: queue the first pipeline that
+        // introduces any unseen shader stage immediately (Wave 1, ~1,100
+        // unique shader primers) so workers warm NVIDIA's driver shader cache
+        // in parallel with zero duplicate 5-second compiles, then queue all
+        // remaining sibling PSO variants behind them (Wave 2, ~37 ms each).
+        let mut primed_shaders: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut siblings: Vec<Arc<Pending>> = Vec::new();
+        let mut schedule_listed = |p: &Arc<Pending>, primers: &mut u64, sib_count: &mut u64| {
+            let mut is_primer = p.computes();
+            for key in p.stage_keys() {
+                if primed_shaders.insert(key) {
+                    is_primer = true;
+                }
+            }
+            if is_primer {
+                queue(p);
+                *primers += 1;
+            } else {
+                siblings.push(p.clone());
+                *sib_count += 1;
+            }
+        };
         // What is read here is also what the first save of the list needs
         // of the files (`super::created::seed`), so that the blobs' writer
         // does not read and key them again; only when both read whole.
@@ -1659,7 +1686,7 @@ fn listed() {
             if try_fast_skip_listed(&p) {
                 fast_skipped += 1;
             } else {
-                queue(&p);
+                schedule_listed(&p, &mut wave1_primers, &mut wave2_siblings);
                 queued += 1;
             }
             // `LARP_QUAD_PREWARM=1`: also every pipeline that can take the
@@ -1678,11 +1705,15 @@ fn listed() {
             if let Some(g) = p.graphics.as_deref()
                 && (with_variant.contains(p.key()) || (quad_prewarm() && g.takes_quad_mask()))
             {
-                queue(&shared(Pending::quad_of(&p)));
+                let q = shared(Pending::quad_of(&p));
+                schedule_listed(&q, &mut wave1_primers, &mut wave2_siblings);
                 variants += 1;
             }
             p
         }));
+        for sib in siblings {
+            queue(&sib);
+        }
         let without_shader = match read {
             Some(Ok(read)) => {
                 let n = read.without_shader;
@@ -1698,6 +1729,8 @@ fn listed() {
         tracing::info!(
             listed = queued + fast_skipped + without_shader,
             queued,
+            wave1_primers,
+            wave2_siblings,
             fast_skipped,
             quad_mask_variants = variants,
             without_a_stored_shader = without_shader,
@@ -2037,10 +2070,9 @@ const REQUESTED: u8 = 2;
 const MAKING: u8 = 3;
 
 /// How far into the graphics lane [`Queue::pop`] looks for a pipeline
-/// whose new shaders no other worker is compiling: a material's variants
-/// run to more than 64 in the world's load (a model of the queue over its
-/// 22,882 pipelines left 441 such starts at 64, 4 at 256).
-const GRAPHICS_SCAN: usize = 256;
+/// whose new shaders no other worker is compiling: widened to 1024 so even
+/// large 300-800 variant materials avoid duplicate cold shader compiles.
+const GRAPHICS_SCAN: usize = 1024;
 
 struct Queue {
     /// Compute pipelines, made ahead of the graphics variants: the slowest
@@ -2053,8 +2085,12 @@ struct Queue {
     /// Every shader a popped pipeline had ([`Pending::stage_keys`]): the
     /// first pipeline with one has the driver compile it.
     started: BTreeSet<usize>,
+    /// Shaders whose first pipeline has already finished compiling in this
+    /// run: subsequent sibling PSOs using only these shaders hit the hot
+    /// driver shader cache (~37 ms, tiny RAM) and bypass the cold-compile gate.
+    finished_shaders: BTreeSet<usize>,
     /// Of those, the ones the first pipeline is still being made with, and
-    /// by which worker: until that worker pops again ([`Queue::done`]).
+    /// by which worker: until that worker pops again ([`Queue::done_with`]).
     compiling: Vec<(usize, usize)>,
 }
 
@@ -2065,13 +2101,27 @@ impl Queue {
             queued: VecDeque::new(),
             requested: VecDeque::new(),
             started: BTreeSet::new(),
+            finished_shaders: BTreeSet::new(),
             compiling: Vec::new(),
         }
     }
 
-    /// Worker `worker` made what it popped last (or leaves).
-    fn done(&mut self, worker: usize) {
-        self.compiling.retain(|&(w, _)| w != worker);
+    /// Worker `worker` finished what it popped last (`succeeded`: whether its
+    /// pipeline was actually made) or is leaving.
+    fn done_with(&mut self, worker: usize, succeeded: bool) {
+        let mut i = 0;
+        while i < self.compiling.len() {
+            if self.compiling[i].0 == worker {
+                let (_, key) = self.compiling.swap_remove(i);
+                if succeeded {
+                    self.finished_shaders.insert(key);
+                } else {
+                    self.started.remove(&key);
+                }
+            } else {
+                i += 1;
+            }
+        }
     }
 
     /// Queues a pipeline, or puts a queued one among those asked for.
@@ -2093,9 +2143,9 @@ impl Queue {
     }
 
     /// The next pipeline for worker `worker` to make, marked as being made
-    /// by it ([`Pending::maker`]) under the queue's lock.
-    fn pop(&mut self, worker: usize) -> Option<Arc<Pending>> {
-        self.done(worker);
+    /// by it ([`Pending::maker`]) under the queue's lock, plus whether every
+    /// shader stage in it has already finished compiling in this run.
+    fn pop_with_warm(&mut self, worker: usize) -> Option<(Arc<Pending>, bool)> {
         // A requested entry can have been claimed by a title thread ([`claim`]).
         let requested = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
@@ -2106,6 +2156,8 @@ impl Queue {
                     .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
             })
             .or_else(|| self.pop_graphics())?;
+        let shaders_warm =
+            !p.shaders.is_empty() && p.stage_keys().all(|k| self.finished_shaders.contains(&k));
         for key in p.stage_keys() {
             if self.started.insert(key) {
                 self.compiling.push((worker, key));
@@ -2113,7 +2165,15 @@ impl Queue {
         }
         p.queue_state.store(MAKING, Ordering::Relaxed);
         p.maker.store(worker_id(worker), Ordering::Release);
-        Some(p)
+        Some((p, shaders_warm))
+    }
+
+    /// The next pipeline for worker `worker` to make, marked as being made
+    /// by it ([`Pending::maker`]) under the queue's lock.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn pop(&mut self, worker: usize) -> Option<Arc<Pending>> {
+        self.done_with(worker, true);
+        self.pop_with_warm(worker).map(|(p, _)| p)
     }
 
     /// The first queued graphics pipeline none of whose shaders another
@@ -2177,11 +2237,12 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
-fn next(worker: usize) -> Arc<Pending> {
+fn next_with_warm(worker: usize, prev_succeeded: bool) -> (Arc<Pending>, bool) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    queue.done_with(worker, prev_succeeded);
     loop {
-        if let Some(p) = queue.pop(worker) {
-            return p;
+        if let Some(pair) = queue.pop_with_warm(worker) {
+            return pair;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
@@ -2335,9 +2396,10 @@ fn workers() -> bool {
                         _ => (&spare.0, &spare.1),
                     };
                     let mut raised: Option<bool> = None;
+                    let mut prev_succeeded = false;
                     loop {
                         if leaves(i, steady, holding_input()) {
-                            QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
+                            QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done_with(i, prev_succeeded);
                             WORKERS.fetch_sub(1, Ordering::Relaxed);
                             return;
                         }
@@ -2345,7 +2407,7 @@ fn workers() -> bool {
                             flag.store(false, Ordering::Release);
                         }
                         let asked = Instant::now();
-                        let p = next(i);
+                        let (p, shaders_warm) = next_with_warm(i, prev_succeeded);
                         // A draw asked for it before this worker took it: a
                         // title thread may be waiting for it since it was
                         // queued, and found no maker to raise then
@@ -2382,13 +2444,12 @@ fn workers() -> bool {
                             // Cleared however `make` ends: no stale maker
                             // for a waiter to raise.
                             let _making = Making::new(&p.maker, worker_id(i));
-                            // A draw-requested pipeline (either already asked
-                            // when popped, or marked urgent mid-wait while
-                            // blocked in `COMPILE_GATE`) bypasses the
-                            // background cold-compile gate independently of
-                            // whether `DuplicateHandle` succeeded.
-                            super::blobs::with_compile_gate_bypass(
-                                p.asked.load(Ordering::Relaxed) != u64::MAX,
+                            // A draw-requested pipeline (or a sibling PSO whose
+                            // shader stages already finished compiling in this
+                            // run and now hit the hot driver cache at ~37 ms)
+                            // bypasses the cold-compile RAM gate.
+                            prev_succeeded = super::blobs::with_compile_gate_bypass(
+                                p.asked.load(Ordering::Relaxed) != u64::MAX || shaders_warm,
                                 urgent,
                                 || p.make(),
                             );
@@ -3838,6 +3899,39 @@ mod tests {
         // The successor's own guard clears it.
         drop(Making::new(&taken.maker, worker_id(5)));
         assert_eq!(taken.maker.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn warm_shader_fast_lane_marks_shaders_warm_only_after_first_pipeline_finishes() {
+        let mut queue = Queue::new();
+        let shader = Arc::new(Shader {
+            stage: "pixel",
+            hash: "shared_ps".to_owned(),
+            container: Default::default(),
+            translated: OnceLock::new(),
+            quad: OnceLock::new(),
+        });
+        let make_p = || Arc::new(Pending::new(vec![shader.clone()], None));
+        let [p1, p2, p3] = [make_p(), make_p(), make_p()];
+        queue.push(&p1, QUEUED);
+        queue.push(&p2, QUEUED);
+        queue.push(&p3, QUEUED);
+
+        // First pipeline with this shader is cold.
+        let (first, warm1) = queue.pop_with_warm(0).unwrap();
+        assert!(Arc::ptr_eq(&first, &p1));
+        assert!(!warm1);
+
+        // While worker 0 is still compiling, a sibling is NOT warm yet.
+        let (second, warm2) = queue.pop_with_warm(1).unwrap();
+        assert!(Arc::ptr_eq(&second, &p2));
+        assert!(!warm2);
+
+        // Once worker 0 succeeds, its shader enters `finished_shaders`, so p3 is warm!
+        queue.done_with(0, true);
+        let (third, warm3) = queue.pop_with_warm(2).unwrap();
+        assert!(Arc::ptr_eq(&third, &p3));
+        assert!(warm3);
     }
 }
 
