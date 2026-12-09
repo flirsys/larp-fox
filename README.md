@@ -1,7 +1,7 @@
 # Larp-Fox (Personal Performance Fork of `larpcity/larp`)
 
 > [!WARNING]
-> **Hardware & Testing Disclaimer:** This fork (**Larp-Fox v3.5**) was developed and tested **ONLY on my own laptop** (`AMD Ryzen 7 H 255`, `16 GB RAM`, `NVIDIA GeForce RTX 5050 Laptop GPU 8 GB` with Resizable BAR / `GPU_UPLOAD`, `Windows 11 x64`).
+> **Hardware & Testing Disclaimer:** This fork (**Larp-Fox v3.6**) was developed and tested **ONLY on my own laptop** (`AMD Ryzen 7 H 255`, `16 GB RAM`, `NVIDIA GeForce RTX 5050 Laptop GPU 8 GB` with Resizable BAR / `GPU_UPLOAD`, `Windows 11 x64`).
 > It has **not** been tested on AMD Radeon, Intel Arc, non-ReBAR GPUs, Linux/Proton, or other hardware configurations. Use at your own risk — Direct BAR1 `GPU_UPLOAD` paths fall back automatically to `DEFAULT` heaps if unsupported and can be disabled individually via `LARP_HEAP_DIRECT=0` and `LARP_BUFOBJ_DIRECT=0`.
 
 A performance-focused personal fork of [larpcity/larp](https://github.com/larpcity/larp) (itself a modified version of [VIctory](https://github.com/Marvisak/VIctory)), running an Xbox Series title natively on Windows from files the user supplies.
@@ -10,7 +10,12 @@ A performance-focused personal fork of [larpcity/larp](https://github.com/larpci
 
 **This repository contains no game files, code, saves, or assets.** Licensed under **GPL-3.0-or-later** ([LICENSE](LICENSE)).
 
-### What's New in Larp-Fox v3.5 (Full Details in [`LARP-FOX-CHANGES.md`](LARP-FOX-CHANGES.md))
+### What's New in Larp-Fox v3.6 (Full Details in [`LARP-FOX-CHANGES.md`](LARP-FOX-CHANGES.md))
+- **Pacer Present, WDDM VRAM Priorities & AVX2 SIMD Suite (`v3.6`, Cache: NONE):**
+  - **Frame-Pacer Title `Present()` (`#4495` `d3f4f39`):** moves the title's DXGI `Present()` onto the pacer thread so the title thread no longer stalls ~25 ms/frame in `Present()` while keeping our `v3.2` async overlapped `eval_fg`.
+  - **WDDM Residency Priorities for 8 GB VRAM (`#3288`):** marks D3D12MA RT/DS pools, oversized RT/DS committed heaps, `alias pool`, and `ownedslab` as WDDM `HIGH`/`Critical`/`Elevated` while streamed textures stay `NORMAL` — eliminating WDDM eviction of active frame targets on long sessions (**`MAX_VRAM` `7,435 -> 6,009 MB`**, worst stutter `3,039 -> 255 ms` `-91.6%`, `p95` `51.15 -> 44.98 ms`, `p99` `64.59 -> 54.89 ms` on the test laptop!).
+  - **AVX2/BMI2 BCPack Texture Decoder (`#4764`)** + **AVX2+FMA DSP/FFT & bit-exact AVX2 XMA2 Audio (`#4649`)**: faster texture streaming and lower CPU wattage (more Dynamic Boost headroom for laptop GPUs).
+  - **Fast `texevents` Slot Lookup (`#4495` `8e8af78`)**, **Single-Lock Mip Send Exchanges (`#4495` `2c2f518`)**, **Skip Redundant `State::clear()` on Recycled Lists (`#4219`)**, and **Quiet Audio Shutdown (`#4447`)**.
 - **Zero-Allocation Inline `enum Op` Queue & Deferred Recording Suite (`v3.4`–`v3.5`, Cache: NONE):** replaces ~100,000+/frame `Box<dyn FnOnce>` closures and secondary `to_vec()` heap allocations in `list.rs` with a `<=48`-byte inline `enum Op`, defers `BeginQuery`/`EndQuery` off title recording threads (~51 sync drains/frame eliminated), adds urgent submit-path worker promotion + cooperative parallel drain in `queue::submit_cut`, scales `LARP_DEFER_WORKERS=8` 1:1 with `subrender`'s 8 recording threads, adds `draw.rs` `last_list_view` cache (~30,000+ fewer `FastMap` lookups/frame) + `Scratch` Vec reuse, and ports upstream `#3951` (4x faster NVMe DirectStorage per-worker handles) and `#3986` (incremental descriptor stage sweep outside submit lock).
 - **Background `PreOpened` Helper Command-List Pool (`v3.3`, Cache: NONE):** `larp-alloc-reset` runs both `ID3D12CommandAllocator::Reset()` and `ID3D12GraphicsCommandList::Reset()` off the submit thread for `copyback::behind`, `small_list`, and `copy_list`, reaped directly from `relay_worker` (`back.open 1.22 -> 0.00 ms`, `prep 6.23 -> 3.23 ms`, `card clock behind_us 5.51 -> 0.33 ms`, GPU busy `94–100%` on the test laptop!).
 - **Async Overlapped DLSS-G / Frame Generation (`v3.2`, Cache: NONE):** upgrades `COPIES` to a 3-slot `InputCopyRing` and splits `dlssfg::present` on `present_queue` into a `~0.1 ms` `reads_title=true` copy list (unblocking `GRAPHICS` immediately) + `reads_title=false` neural FG evaluation running concurrently with Frame `N+1` (`LARP_FG_ASYNC_EVAL=0` opt-out), plus lock-free `HostList::has_open_uses` (`sent_obj 0.47 -> 0.00 ms`).

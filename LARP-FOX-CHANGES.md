@@ -1,4 +1,4 @@
-# Larp-Fox Changelog (v2.1 – v3.5)
+# Larp-Fox Changelog (v2.1 – v3.6)
 
 **Authors (Larp-Fox fork):** [flirsys](https://github.com/flirsys) & **Antigravity (made by Fox)** (forked from [larpcity/larp](https://github.com/larpcity/larp) / [Marvisak/VIctory](https://github.com/Marvisak/VIctory)).
 
@@ -29,11 +29,29 @@
 | `v3.1` | `6.23 ms` (`p95 54.95 ms`, `p99 70.22 ms`, `d50 1.86 ms`) | `1.15 ms` | `~90` (`h=0, o=0`) | Background `larp-alloc-reset` worker + merged `mips_send`+`texture_drain` list + cached `list7` + lock-free `Shadow::whole_due` + `#4477` `WaitOnAddress` + `#4014` realtime `dstorage` + `LARP_REFLEX_SLEEP=0` |
 | `v3.2` | `5.22 ms` (`p95 48.41 ms`, `p99 59.60 ms`, `sent_obj 0.01 ms`) | `0.80 ms` | `~85` (`h=0, o=0`) | Async overlapped DLSS-G / FG (`InputCopyRing` + `eval_fg` split), lockless `workers::schedule` + double-buffered `Queue` Vec reuse, lock-free `HostList::has_open_uses` |
 | `v3.3` | **`3.23 ms`** (`max 4.9 ms`, `back.open 0.00 ms`, `behind_us 0.80 ms`) | **`0.60 ms`** | `~85` (`h=0, o=0`) | Background `PreOpened` helper command-list pool (`allocator.Reset()` + `list.Reset()` off submit thread, reaped from `relay_worker`) |
-| **`v3.4`–`v3.5`** | **`3.87 ms`** @ **7,412** draws (`behind_us 0.33 ms`, GPU **94–100%**) | `0.78 ms` | `~85` (`h=0, o=0`) | **Cache: NONE!** Zero-alloc `<=48B` inline `enum Op` queue, deferred `BeginQuery`/`EndQuery`, urgent submit-path drain, 8 defer workers, `draw.rs` `last_list_view` + `Scratch` reuse, `#3951` 4x NVMe `dstorage`, `#3986` incremental stage sweep, smart High-Visuals `settings.ini` preset |
+| `v3.4`–`v3.5` | `3.87 ms` @ 7,412 draws (`p95 51.15 ms`, `p99 64.59 ms`, `VRAM 7,435 MB`) | `0.78 ms` | `~85` (`h=0, o=0`) | **Cache: NONE!** Zero-alloc `<=48B` inline `enum Op` queue, deferred `BeginQuery`/`EndQuery`, urgent submit-path drain, 8 defer workers, `draw.rs` `last_list_view` + `Scratch` reuse, `#3951` 4x NVMe `dstorage`, `#3986` incremental stage sweep |
+| **`v3.6`** | **`3.29 ms`** (`fps 27.49`, **`p95 44.98 ms`**, **`p99 54.89 ms`**, **`VRAM 6,009 MB`**) | `0.78 ms` | `~85` (`h=0, o=0`) | **Cache: NONE!** Frame-pacer title `Present()` (`#4495 d3f4f39`), WDDM residency priorities (`#3288`), AVX2/BMI2 BCPack (`#4764`), AVX2+FMA DSP/XMA (`#4649`), `#4219` skip `State::clear`, `#4495` fast `texevents` + single-lock mip send (`8e8af78`, `2c2f518`), `#4447` quiet audio shutdown |
 
 ---
 
 ## Release Notes
+
+### `v3.6` — Pacer Present, WDDM VRAM Priorities, AVX2 SIMD & Fast `texevents` (`Cache: NONE`)
+- **Frame-Pacer Title `Present()` (`#4495` `d3f4f39`, `crates/larp-gpu/src/dlssfg.rs`):**
+  - Offloads the title's DXGI `Present()` onto the `pacer` thread so the title thread stops blocking inside `Present()` while keeping `v3.2` async overlapped `eval_fg` (`InputCopyRing` + `reads_title=false`).
+- **WDDM Residency Priorities for 8 GB VRAM (`#3288`, `d3d12ma/shim.cpp`, `poolheap.rs`, `ownedslab.rs`, `texheap.rs`, `residency.rs`):**
+  - Tags D3D12MA RT/DS pool (`pools[1]`), oversized RT/DS committed heaps, `alias pool` heaps, and `ownedslab` heaps with WDDM `HIGH`/`Critical`/`Elevated` residency priority while keeping streamed textures at `NORMAL`, eliminating WDDM active-target evictions on long sessions (`MAX_VRAM` `7,435 -> 6,009 MB`, worst spike `3,039 -> 255 ms` `-91.6%`, `<20 fps` windows `18 -> 1`).
+- **AVX2/BMI2 BCPack Texture Decoder (`#4764`, `crates/larp-formats/src/bcpack/`):**
+  - 256-bit SIMD decoding for BC1/BC3/BC5/BC7 + dedicated `bc7_fast` path with full scalar-equivalence tests.
+- **AVX2+FMA DSP/FFT & Bit-Exact AVX2 XMA2 Audio (`#4649`, `crates/larp-formats/src/xma.rs`, `crates/larp-hle/src/modules/dsp/`):**
+  - Reduces CPU audio decode overhead and frees CPU TDP headroom for laptop GPU Dynamic Boost.
+- **Submission & Recording Micro-Optimizations (`#4219`, `#4495` `8e8af78` & `2c2f518`, `#4447`):**
+  - Skips redundant `State::clear()` on untouched recycled `SPARE_STATES` command lists (`draw.rs`, `list.rs`).
+  - Uses fast hash maps for `texevents` registry slot lookups and takes registry/handles locks once per mip send (`texevents.rs`, `mips.rs`, `host.rs`).
+  - Silences spurious audio output warnings during title shutdown (`#4447`).
+- **Launcher & 8 GB Turbo Preset:**
+  - Re-enabled Reflex pre-tick sleep (commented out `LARP_REFLEX_SLEEP=0` in `bin\launch.ps1`) + `reflex = boost` to eliminate 2–3 frame render-queue latency when GPU-bound at 95–100%.
+  - Paired with `stream_budget = 3000` (`options.ini`) and `dlss_preset = E` / `frame_generator = fsr` option (`-3.5..4 ms` pure GPU/TDP savings while keeping console-locked `30 fps` cadence!).
 
 ### `v3.5` (includes `v3.2`–`v3.4`) — Zero-Alloc Inline Command Queue, Async DLSS-G, PreOpened Lists & 4x NVMe Streaming (`Cache: NONE`)
 - **Zero-Allocation Inline `enum Op` Command Queue (`crates/larp-gpu/src/list.rs`):**
