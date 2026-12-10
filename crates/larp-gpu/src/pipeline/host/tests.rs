@@ -138,3 +138,101 @@ fn without_a_geometry_stage_a_refusal_is_not_retried() {
     let (made, ..) = run(false, &[Outcome::PassedOver]);
     assert!(matches!(made, Fallback::PassedOver), "{made:?}");
 }
+
+#[test]
+fn root_descriptor_flags_and_denied_stages_serialize_cleanly() {
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    for slot in [
+        larp_shader::emit::SLOT_STRIDES,
+        larp_shader::emit::SLOT_SHIFTS,
+    ] {
+        assert_eq!(
+            super::root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_SRV, slot),
+            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+        );
+    }
+    for slot in [0u8, 1, 7, 15] {
+        assert_eq!(
+            super::root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_CBV, slot),
+            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+        );
+    }
+    for slot in [
+        0u8,
+        3,
+        larp_shader::emit::SLOT_MEMORY,
+        larp_shader::emit::sites::SLOT_RTAS,
+        larp_shader::emit::sites::SLOT_RTAS + 1,
+    ] {
+        assert_eq!(
+            super::root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_SRV, slot),
+            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+        );
+    }
+    for slot in [
+        0u8,
+        larp_shader::emit::SLOT_STRIDES,
+        larp_shader::emit::SLOT_SHIFTS,
+        larp_shader::emit::SLOT_FAULTS,
+        larp_shader::emit::sites::SLOT_RT_COUNTS,
+        crate::rt::SLOT_POOL,
+    ] {
+        assert_eq!(
+            super::root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_UAV, slot),
+            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+        );
+    }
+
+    let vs_ps = super::denied_stages(&[D3D12_SHADER_VISIBILITY_VERTEX, D3D12_SHADER_VISIBILITY_PIXEL]);
+    assert!(vs_ps.contains(D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS));
+    assert!(vs_ps.contains(D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS));
+    assert!(vs_ps.contains(D3D12_ROOT_SIGNATURE_FLAG_DENY_AMPLIFICATION_SHADER_ROOT_ACCESS));
+    assert!(vs_ps.contains(D3D12_ROOT_SIGNATURE_FLAG_DENY_MESH_SHADER_ROOT_ACCESS));
+    assert!(!vs_ps.contains(D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS));
+    assert!(!vs_ps.contains(D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS));
+
+    let ms_only = super::denied_stages(&[D3D12_SHADER_VISIBILITY_MESH]);
+    assert!(ms_only.contains(D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS));
+    assert!(ms_only.contains(D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS));
+    assert!(!ms_only.contains(D3D12_ROOT_SIGNATURE_FLAG_DENY_MESH_SHADER_ROOT_ACCESS));
+
+    let params = [
+        (D3D12_ROOT_PARAMETER_TYPE_CBV, 0u8, D3D12_SHADER_VISIBILITY_VERTEX),
+        (D3D12_ROOT_PARAMETER_TYPE_SRV, larp_shader::emit::SLOT_STRIDES, D3D12_SHADER_VISIBILITY_PIXEL),
+        (D3D12_ROOT_PARAMETER_TYPE_SRV, larp_shader::emit::SLOT_SHIFTS, D3D12_SHADER_VISIBILITY_PIXEL),
+        (D3D12_ROOT_PARAMETER_TYPE_SRV, larp_shader::emit::SLOT_MEMORY, D3D12_SHADER_VISIBILITY_PIXEL),
+        (D3D12_ROOT_PARAMETER_TYPE_UAV, larp_shader::emit::SLOT_FAULTS, D3D12_SHADER_VISIBILITY_PIXEL),
+    ]
+    .map(|(kind, slot, vis)| D3D12_ROOT_PARAMETER1 {
+        ParameterType: kind,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                ShaderRegister: u32::from(slot),
+                RegisterSpace: 1,
+                Flags: super::root_descriptor_flags(kind, slot),
+            },
+        },
+        ShaderVisibility: vis,
+    });
+    let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+        Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+            Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                NumParameters: params.len() as u32,
+                pParameters: params.as_ptr(),
+                Flags: D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
+                    | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+                    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED
+                    | vs_ps,
+                ..Default::default()
+            },
+        },
+    };
+    let mut blob = None;
+    let mut err = None;
+    // SAFETY: valid versioned root signature description on stack.
+    let res = unsafe { D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut err)) };
+    assert!(res.is_ok(), "root signature serialization failed: {res:?}");
+    assert!(blob.is_some());
+}

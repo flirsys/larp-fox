@@ -809,6 +809,15 @@ fn mirrors_made() {
 /// queue goes behind them ([`Host::behind_copies`]).
 static COPIES_UNSIGNALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Closed copy-queue command lists queued within a single submission under the
+/// submission lock (`pieces_send`, `small_and_heap_send`, `small_send`,
+/// `heapfeed::send`) so [`Host::signal_copies`] submits them in one
+/// `copy_queue.ExecuteCommandLists` call before signalling [`Host::copy_fence`].
+struct PendingCopyLists(Vec<Option<ID3D12CommandList>>);
+// SAFETY: D3D12 command lists are free-threaded COM objects and access is serialized by the mutex.
+unsafe impl Send for PendingCopyLists {}
+static PENDING_COPY_LISTS: Mutex<PendingCopyLists> = Mutex::new(PendingCopyLists(Vec::new()));
+
 /// Since the last frame line: host submissions whose queue was to go behind
 /// copies of the copy queue it was not behind yet ([`Host::behind_copies`]),
 /// and of them those for which the copy queue had not reached them (a wait
@@ -9655,8 +9664,11 @@ impl Host {
                         list.Close()?;
                         let t_exec = std::time::Instant::now();
                         COPY_SUB_US[2].fetch_add((t_exec - t_rec).as_micros() as u64, Ordering::Relaxed);
-                        self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
-                        COPY_SUB_US[3].fetch_add(t_exec.elapsed().as_micros() as u64, Ordering::Relaxed);
+                        PENDING_COPY_LISTS
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0
+                            .push(Some(list.cast()?));
                         Ok(())
                     })
                 };
@@ -9703,8 +9715,16 @@ impl Host {
                     list.Close()?;
                     let t_exec = std::time::Instant::now();
                     COPY_SUB_US[2].fetch_add((t_exec - t_rec).as_micros() as u64, Ordering::Relaxed);
-                    self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
-                    COPY_SUB_US[3].fetch_add(t_exec.elapsed().as_micros() as u64, Ordering::Relaxed);
+                    if opt {
+                        PENDING_COPY_LISTS
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0
+                            .push(Some(list.cast()?));
+                    } else {
+                        self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                        COPY_SUB_US[3].fetch_add(t_exec.elapsed().as_micros() as u64, Ordering::Relaxed);
+                    }
                     Ok(())
                 })
             };
@@ -9730,11 +9750,36 @@ impl Host {
         COPY_STAT[1].fetch_add(out_copies, Ordering::Relaxed);
     }
 
-    /// Signals [`Host::copy_fence`] once behind any unsignalled copy-queue
+    /// Flushes any batched copy-queue command lists in one `ExecuteCommandLists`
+    /// call and signals [`Host::copy_fence`] once behind any unsignalled copy-queue
     /// work so [`Host::copy_queue`] can advance and signal concurrently with
     /// CPU submission preparation. Called under the submission lock, as
     /// [`Host::copy_send`] is.
     fn signal_copies(&self) {
+        let mut batch = {
+            let mut g = PENDING_COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+            if g.0.is_empty() {
+                Vec::new()
+            } else {
+                std::mem::take(&mut g.0)
+            }
+        };
+        if !batch.is_empty() {
+            let t_exec = std::time::Instant::now();
+            // SAFETY: all lists in `batch` are closed and their allocators/buffers
+            // are retained until their submission finishes via `keep_copy`.
+            unsafe {
+                crate::submitzones::host(|| {
+                    self.copy_queue.ExecuteCommandLists(&batch);
+                });
+            }
+            COPY_SUB_US[3].fetch_add(t_exec.elapsed().as_micros() as u64, Ordering::Relaxed);
+            batch.clear();
+            let mut g = PENDING_COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+            if g.0.capacity() == 0 {
+                g.0 = batch;
+            }
+        }
         if COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed) {
             let value = self.copy_sent.load(Ordering::Acquire) + 1;
             // SAFETY: our queue and its fence.

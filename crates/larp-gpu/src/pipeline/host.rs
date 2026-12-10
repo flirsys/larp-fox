@@ -807,7 +807,7 @@ impl HostPipeline {
                             Descriptor: D3D12_ROOT_DESCRIPTOR1 {
                                 ShaderRegister: u32::from(slot),
                                 RegisterSpace: ROOT_CBV_SPACE,
-                                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                                Flags: root_descriptor_flags(kind, slot),
                             },
                         },
                         ShaderVisibility: visibility,
@@ -839,7 +839,13 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
-        let (root, root_blob_arc) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
+        let visible: Vec<D3D12_SHADER_VISIBILITY> = stages.iter().map(|&(_, v, _)| v).collect();
+        let deny = if compute.is_some() {
+            D3D12_ROOT_SIGNATURE_FLAG_NONE
+        } else {
+            denied_stages(&visible)
+        };
+        let (root, root_blob_arc) = match root_signature(&host.device, &params, &samplers, compute.is_some(), deny) {
             Ok(root) => root,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
@@ -1447,11 +1453,55 @@ struct SharedRootWithBytes(ID3D12RootSignature, std::sync::Arc<[u8]>);
 unsafe impl Send for SharedRootWithBytes {}
 unsafe impl Sync for SharedRootWithBytes {}
 
+/// Root-descriptor flags for a non-tabled root parameter (upstream PR #5497):
+/// - Provably read-only layer metadata root SRVs (`SLOT_STRIDES`, `SLOT_SHIFTS`)
+///   use `DATA_STATIC_WHILE_SET_AT_EXECUTE` so D3D12 drivers can cache metadata
+///   loads without volatile coherence overhead.
+/// - Title root CBVs, `SLOT_MEMORY`, title/RTAS root SRVs, and all UAVs stay
+///   `DATA_VOLATILE`.
+fn root_descriptor_flags(
+    kind: D3D12_ROOT_PARAMETER_TYPE,
+    slot: u8,
+) -> D3D12_ROOT_DESCRIPTOR_FLAGS {
+    match kind {
+        D3D12_ROOT_PARAMETER_TYPE_SRV
+            if matches!(
+                slot,
+                larp_shader::emit::SLOT_STRIDES | larp_shader::emit::SLOT_SHIFTS
+            ) =>
+        {
+            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+        }
+        _ => D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+    }
+}
+
+/// Root-signature deny flags for shader stages absent from a graphics pipeline
+/// (upstream PR #5401, enabled across NVIDIA & AMD): Hull, Domain, and
+/// Amplification are never used, and any absent Vertex/Mesh/Pixel stage is
+/// denied so the driver skips unneeded root-table binding work on PSO switches.
+pub(crate) fn denied_stages(visible: &[D3D12_SHADER_VISIBILITY]) -> D3D12_ROOT_SIGNATURE_FLAGS {
+    let mut deny = D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS
+        | D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS
+        | D3D12_ROOT_SIGNATURE_FLAG_DENY_AMPLIFICATION_SHADER_ROOT_ACCESS;
+    for (stage, flag) in [
+        (D3D12_SHADER_VISIBILITY_VERTEX, D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS),
+        (D3D12_SHADER_VISIBILITY_MESH, D3D12_ROOT_SIGNATURE_FLAG_DENY_MESH_SHADER_ROOT_ACCESS),
+        (D3D12_SHADER_VISIBILITY_PIXEL, D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS),
+    ] {
+        if !visible.contains(&stage) {
+            deny |= flag;
+        }
+    }
+    deny
+}
+
 fn root_signature(
     device: &ID3D12Device,
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
+    deny: D3D12_ROOT_SIGNATURE_FLAGS,
 ) -> windows::core::Result<(ID3D12RootSignature, std::sync::Arc<[u8]>)> {
     use windows::core::Interface;
     let input = if compute {
@@ -1461,7 +1511,8 @@ fn root_signature(
     };
     let flags = input
         | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
-        | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
+        | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED
+        | deny;
 
     // Fast path: match the structural description BEFORE calling
     // `D3D12SerializeVersionedRootSignature`, avoiding redundant COM serialization
@@ -1665,8 +1716,8 @@ mod cache_tests {
             ..Default::default()
         }];
 
-        let (r0, b0) = root_signature(&dev, &params, &samplers, false).expect("first root_signature");
-        let (r1, b1) = root_signature(&dev, &params, &samplers, false).expect("cached root_signature");
+        let (r0, b0) = root_signature(&dev, &params, &samplers, false, D3D12_ROOT_SIGNATURE_FLAG_NONE).expect("first root_signature");
+        let (r1, b1) = root_signature(&dev, &params, &samplers, false, D3D12_ROOT_SIGNATURE_FLAG_NONE).expect("cached root_signature");
         assert_eq!(r0.as_raw(), r1.as_raw());
         assert_eq!(&*b0, &*b1);
 
@@ -1699,7 +1750,7 @@ mod cache_tests {
 
         let t_after = std::time::Instant::now();
         for _ in 0..N {
-            let _ = root_signature(&dev, &params, &samplers, false).unwrap();
+            let _ = root_signature(&dev, &params, &samplers, false, D3D12_ROOT_SIGNATURE_FLAG_NONE).unwrap();
         }
         let after_ms = t_after.elapsed().as_secs_f64() * 1000.0;
         println!("20,000 root_signature calls: serialize+cached_root = {before_ms:.2} ms | structural cache = {after_ms:.2} ms ({:.1}x)", before_ms / after_ms.max(1e-6));
