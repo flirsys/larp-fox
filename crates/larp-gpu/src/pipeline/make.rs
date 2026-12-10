@@ -1469,7 +1469,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     {
         p.world.store(true, Ordering::Relaxed);
     }
-    if !try_fast_skip_listed(&p) {
+    if !try_fast_skip_listed(&p) && !try_smart_skip_cold_graphics(&p) {
         queue(&p);
     }
     // `LARP_QUAD_PREWARM`: a creation before the render phases (the menu's
@@ -1604,6 +1604,79 @@ fn try_mark_warmed_unasked(p: &Pending) -> bool {
     true
 }
 
+/// Minimum entries in `drawn-pipelines.txt` before smart preload activates
+/// (first-ever installs with an empty or tiny list still warm the full set).
+const SMART_PRELOAD_MIN_DRAWN: usize = 100;
+
+/// Non-drawn cold graphics pipelines skipped during startup/world-load preload
+/// when smart preload is active ([`try_smart_skip_cold_graphics`]).
+static SMART_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+fn parse_smart_preload(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
+/// Full set of previously drawn graphics pipelines (`drawn-pipelines.txt`) plus
+/// quad-mask parent keys (`quad-pipelines.txt`) when smart preload is active,
+/// or `None` when disabled (`LARP_SMART_PRELOAD=0`, `LARP_PRELOAD=1`,
+/// `keep_graphics_pipelines`, or fewer than [`SMART_PRELOAD_MIN_DRAWN`] entries).
+fn smart_preload_set() -> Option<&'static std::collections::HashSet<String>> {
+    static KEEP: OnceLock<Option<std::collections::HashSet<String>>> = OnceLock::new();
+    KEEP.get_or_init(|| {
+        if preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref())
+            || !parse_smart_preload(std::env::var("LARP_SMART_PRELOAD").ok().as_deref())
+            || keep_graphics_pipelines()
+        {
+            return None;
+        }
+        let mut keep = super::created::drawn();
+        let drawn_count = keep.len();
+        if drawn_count < SMART_PRELOAD_MIN_DRAWN {
+            return None;
+        }
+        let quads = super::created::quads();
+        let quad_count = quads.len();
+        keep.extend(quads);
+        tracing::info!(
+            drawn = drawn_count,
+            quads = quad_count,
+            kept_graphics = keep.len(),
+            "pipelines: smart preload active — precompiling compute + drawn/quad graphics only; unseen graphics compile on-demand (LARP_SMART_PRELOAD=0 for full preload)"
+        );
+        Some(keep)
+    })
+    .as_ref()
+}
+
+/// Skips queueing a cold, never-drawn graphics pipeline during startup/creation
+/// when smart preload is active. Compute pipelines, quad-mask variants,
+/// previously drawn pipelines, world-load kept pipelines, and anything already
+/// asked for by a draw are NEVER skipped. If a skipped pipeline is later drawn,
+/// [`ready`] compiles it on demand and `created::note_drawn` records it for all
+/// future startups.
+fn try_smart_skip_cold_graphics(p: &Pending) -> bool {
+    if p.computes()
+        || p.base.is_some()
+        || p.world.load(Ordering::Relaxed)
+        || p.asked.load(Ordering::Relaxed) != u64::MAX
+        || p.warmed.load(Ordering::Relaxed)
+        || p.made.get().is_some()
+        || p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED
+    {
+        return false;
+    }
+    let Some(keep) = smart_preload_set() else {
+        return false;
+    };
+    if keep.contains(&p.key) {
+        return false;
+    }
+    SMART_SKIPPED.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
 /// Fast-skips a non-resident graphics pipeline during the startup hold
 /// ([`listed`] and the title's startup [`created`] burst) when the warm
 /// manifest is on (`Mode::On`) and the primed disk index confirms its blob is
@@ -1655,7 +1728,7 @@ fn listed() {
             let _ = index.join();
         });
         let with_variant = super::created::quads();
-        let [mut queued, mut fast_skipped, mut variants, mut wave1_primers, mut wave2_siblings] = [0u64; 5];
+        let [mut queued, mut fast_skipped, mut smart_skipped, mut variants, mut wave1_primers, mut wave2_siblings] = [0u64; 6];
         // Two-wave shader-priming preload: queue the first pipeline that
         // introduces any unseen shader stage immediately (Wave 1, ~1,100
         // unique shader primers) so workers warm NVIDIA's driver shader cache
@@ -1685,6 +1758,8 @@ fn listed() {
             let p = shared(pending);
             if try_fast_skip_listed(&p) {
                 fast_skipped += 1;
+            } else if try_smart_skip_cold_graphics(&p) {
+                smart_skipped += 1;
             } else {
                 schedule_listed(&p, &mut wave1_primers, &mut wave2_siblings);
                 queued += 1;
@@ -1727,11 +1802,12 @@ fn listed() {
             None => 0,
         };
         tracing::info!(
-            listed = queued + fast_skipped + without_shader,
+            listed = queued + fast_skipped + smart_skipped + without_shader,
             queued,
             wave1_primers,
             wave2_siblings,
             fast_skipped,
+            smart_skipped,
             quad_mask_variants = variants,
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
@@ -1870,9 +1946,30 @@ fn progress() {
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(u64, u64, bool)> = None;
         let mut last_commit_sample = Instant::now();
+        let mut last_compile_sample = Instant::now();
+        let mut current_compile_limit = INITIAL_COMPILE_LIMIT.load(Ordering::Relaxed);
         let mut commit_warning_active = false;
         loop {
             std::thread::sleep(Duration::from_millis(250));
+            if HOLD.load(Ordering::Relaxed)
+                && !COMPILE_LIMIT_EXPLICIT.load(Ordering::Relaxed)
+                && last_compile_sample.elapsed() >= Duration::from_secs(1)
+            {
+                last_compile_sample = Instant::now();
+                if let Some(commit) = SystemCommit::sample() {
+                    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+                    let next = dynamic_compile_limit(logical, total_ram_gib(), Some(commit.headroom()), true);
+                    if next != current_compile_limit {
+                        current_compile_limit = next;
+                        super::blobs::set_compile_limit(next);
+                        tracing::info!(
+                            compile_limit = next,
+                            headroom_mib = commit.headroom() >> 20,
+                            "pipelines: adjusted dynamic compile limit while held at menu"
+                        );
+                    }
+                }
+            }
             if (keep_graphics_pipelines() || keep_drawn_pipelines_enabled())
                 && last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL
             {
@@ -1902,6 +1999,11 @@ fn progress() {
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
                     note_hold_ended();
                     HOLD.store(false, Ordering::Relaxed);
+                    if !COMPILE_LIMIT_EXPLICIT.load(Ordering::Relaxed) {
+                        let steady_limit = memory_cap(total_ram_gib());
+                        current_compile_limit = steady_limit;
+                        super::blobs::set_compile_limit(steady_limit);
+                    }
                     super::blobs::release_on_disk_index();
                     super::blobs::flush_manifest_if_dirty();
                     let (shader_cache_hits, shader_cache_misses) = crate::shader_cache::counts();
@@ -1913,6 +2015,7 @@ fn progress() {
                     tracing::info!(
                         made,
                         fast_skipped = FAST_SKIPPED.load(Ordering::Relaxed),
+                        smart_skipped = SMART_SKIPPED.load(Ordering::Relaxed),
                         resident_graphics = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
                         loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
                         skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
@@ -2266,6 +2369,38 @@ fn next_with_warm(worker: usize, prev_succeeded: bool) -> (Arc<Pending>, bool) {
 /// count, of which those past the first leave when the hold ends.
 /// `LARP_PRELOAD_THREADS` (or `LARP_PRELOAD_CPU`) sets one count for both:
 /// `low`, `medium`, `high`, `max` or a number.
+/// Whether the user explicitly pinned `LARP_PRELOAD_THREADS` / `LARP_PRELOAD_CPU`.
+static COMPILE_LIMIT_EXPLICIT: AtomicBool = AtomicBool::new(false);
+/// Initial compile limit passed to `blobs::set_compile_limit` at worker start.
+static INITIAL_COMPILE_LIMIT: AtomicUsize = AtomicUsize::new(4);
+
+/// Computes the safe concurrent cold-compile limit given CPU threads, total RAM,
+/// live Windows commit headroom, and whether the title is currently held at its
+/// menu. During menu hold (when the title itself uses minimal RAM), 16+ GiB PCs
+/// scale up to 3/4 of logical cores (up to 16; e.g. 12 on a 16-thread Zen 4)
+/// while commit headroom >= 4 GiB, stepping down smoothly if commit headroom
+/// tightens to prevent OOM. Once gameplay starts (`holding == false`), returns
+/// steady `memory_cap(ram_gib)`.
+fn dynamic_compile_limit(
+    logical: usize,
+    ram_gib: Option<u64>,
+    headroom_bytes: Option<u64>,
+    holding: bool,
+) -> usize {
+    let base = memory_cap(ram_gib);
+    if !holding || ram_gib.is_none_or(|gb| gb <= 12) {
+        return base;
+    }
+    let hold_max = (logical * 3 / 4).clamp(base, 16);
+    match headroom_bytes {
+        Some(h) if h >= (4u64 << 30) => hold_max,
+        Some(h) if h >= (2_560u64 << 20) => hold_max.min(8).max(base),
+        Some(h) if h >= (1_536u64 << 20) => base,
+        Some(_) => base.min(2).max(1),
+        None => base,
+    }
+}
+
 fn worker_count() -> (usize, usize) {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
@@ -2282,9 +2417,18 @@ fn worker_count() -> (usize, usize) {
         None => None,
     };
     let compile_limit = match asked {
-        Some(n) => n,
-        None => memory_cap(ram_gib),
+        Some(n) => {
+            COMPILE_LIMIT_EXPLICIT.store(true, Ordering::Relaxed);
+            n
+        }
+        None => dynamic_compile_limit(
+            logical,
+            ram_gib,
+            SystemCommit::sample().map(|c| c.headroom()),
+            HOLD.load(Ordering::Relaxed),
+        ),
     };
+    INITIAL_COMPILE_LIMIT.store(compile_limit, Ordering::Relaxed);
     super::blobs::set_compile_limit(compile_limit);
     let (workers, while_held) = match asked {
         Some(n) => (n, n),
@@ -3323,6 +3467,29 @@ mod tests {
         assert!(drawn_commit_next_low(true, floor, floor));
         assert!(drawn_commit_next_low(true, floor + DRAWN_COMMIT_RECOVERY_HYSTERESIS_BYTES - 1, floor));
         assert!(!drawn_commit_next_low(true, floor + DRAWN_COMMIT_RECOVERY_HYSTERESIS_BYTES, floor));
+    }
+
+    #[test]
+    fn smart_preload_defaults_on_with_opt_out_and_dynamic_compile_limit_scales_with_headroom() {
+        assert!(parse_smart_preload(None));
+        assert!(parse_smart_preload(Some("")));
+        assert!(parse_smart_preload(Some("1")));
+        assert!(parse_smart_preload(Some("on")));
+        assert!(!parse_smart_preload(Some("0")));
+        assert!(!parse_smart_preload(Some("off")));
+        assert!(!parse_smart_preload(Some("FALSE")));
+        assert!(!parse_smart_preload(Some(" no ")));
+
+        // 16-thread / 16 GiB (reported as 15 GiB) laptop while held at menu:
+        assert_eq!(dynamic_compile_limit(16, Some(15), Some(6 << 30), true), 12);
+        assert_eq!(dynamic_compile_limit(16, Some(15), Some(3 << 30), true), 8);
+        assert_eq!(dynamic_compile_limit(16, Some(15), Some(2 << 30), true), 4);
+        assert_eq!(dynamic_compile_limit(16, Some(15), Some(1 << 30), true), 2);
+        assert_eq!(dynamic_compile_limit(16, Some(15), None, true), 4);
+        // Once gameplay starts (holding=false), drops back to steady memory_cap (4):
+        assert_eq!(dynamic_compile_limit(16, Some(15), Some(8 << 30), false), 4);
+        // Low-RAM (<=12 GiB) stays conservative even at menu:
+        assert_eq!(dynamic_compile_limit(16, Some(8), Some(6 << 30), true), 4);
     }
 
     #[test]
