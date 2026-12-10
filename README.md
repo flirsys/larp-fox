@@ -1,16 +1,30 @@
 # Larp-Fox (Personal Performance Fork of `larpcity/larp`)
 
 > [!WARNING]
-> **Hardware & Testing Disclaimer:** This fork (**Larp-Fox v3.6**) was developed and tested **ONLY on my own laptop** (`AMD Ryzen 7 H 255`, `16 GB RAM`, `NVIDIA GeForce RTX 5050 Laptop GPU 8 GB` with Resizable BAR / `GPU_UPLOAD`, `Windows 11 x64`).
-> It has **not** been tested on AMD Radeon, Intel Arc, non-ReBAR GPUs, Linux/Proton, or other hardware configurations. Use at your own risk — Direct BAR1 `GPU_UPLOAD` paths fall back automatically to `DEFAULT` heaps if unsupported and can be disabled individually via `LARP_HEAP_DIRECT=0` and `LARP_BUFOBJ_DIRECT=0`.
+> **Hardware & Testing Disclaimer:** This fork (**Larp-Fox v3.9**) was developed and tested **ONLY on my own laptop** (`AMD Ryzen 7 H 255`, `16 GB RAM`, `NVIDIA GeForce RTX 5050 Laptop GPU 8 GB` with Resizable BAR / `GPU_UPLOAD`, `Windows 11 x64`, `1080p`).
+> It has **not** been tested on AMD Radeon, Intel Arc, non-ReBAR GPUs, Linux/Proton, or other hardware configurations. On **8 GB VRAM** GPUs, **`series-s.cmd`** is strongly recommended for locked 30 FPS; **`series-x.cmd`** runs the heavier Series X profile (`6,000–7,600 draws/frame`) and requires `resolution = 1920x1080` + `stream_budget = 2200` + `upscaler_mode = balanced`. Use at your own risk — Direct BAR1 `GPU_UPLOAD` paths fall back automatically to `DEFAULT` heaps if unsupported and can be disabled individually via `LARP_HEAP_DIRECT=0` and `LARP_BUFOBJ_DIRECT=0`.
 
 A performance-focused personal fork of [larpcity/larp](https://github.com/larpcity/larp) (itself a modified version of [VIctory](https://github.com/Marvisak/VIctory)), running an Xbox Series title natively on Windows from files the user supplies.
 
-**Authors (Larp-Fox fork):** [flirsys](https://github.com/flirsys) & **Antigravity (made by Fox)** — built on top of [larpcity/larp](https://github.com/larpcity/larp) and [Marvisak/VIctory](https://github.com/Marvisak/VIctory).
+**Authors (Larp-Fox fork):** [flirsys](https://github.com/flirsys) & **Gemini / Antigravity (made by Fox)** — built on top of [larpcity/larp](https://github.com/larpcity/larp) and [Marvisak/VIctory](https://github.com/Marvisak/VIctory).
 
 **This repository contains no game files, code, saves, or assets.** Licensed under **GPL-3.0-or-later** ([LICENSE](LICENSE)).
 
-### What's New in Larp-Fox v3.6 (Full Details in [`LARP-FOX-CHANGES.md`](LARP-FOX-CHANGES.md))
+### What's New in Larp-Fox v3.9 (includes `v3.7`–`v3.8`, Full Details in [`LARP-FOX-CHANGES.md`](LARP-FOX-CHANGES.md))
+- **Wave-1 Smart Preload, Zero In-Play Shader Freezes & Visual Fixes (`v3.9`, Cache: NONE):**
+  - **Wave-1 Smart Preload (`pipeline/make.rs`):** precompiles compute + drawn/quad graphics AND all Wave-1 unique shader primers once at the menu (`~25 s` warm start, skipping `~76k` redundant Wave-2 sibling PSOs) with a dynamic RAM-aware 12-thread `CompileGate` — eliminating `13 s` in-play cold-compile stalls (`dropped without host pipeline: 0`, `CPU prep 1.8–3.0 ms/frame` on the test laptop). Opt-out: `LARP_SMART_PRELOAD=0`.
+  - **Fixes `#1816` Night Water Red-Blue Outline (`poolheap.rs`):** splits RT/DS, non-RT textures, and buffers into separate heaps (`one_heap = false`) and disables RT/DS target aliasing by default (`LARP_ALIAS_RT_SHARE=1` opt-in), keeping non-RT/buffer VRAM savings without corrupting night water edges.
+  - **DLSS CNN Presets `E`, `C`, `F` in `F10` (`settings.rs`) + Universal 16× AF (`sampler.rs`):** exposes NVIDIA's classic CNN models (`E` default — clean non-generative image, faster than Transformer `K`/`M`) alongside `K`/`J`/`M`/`L` in the F10 menu, unlocks `LARP_ANISO_16=1` across all upscalers including native `OWN`, and switches to `LARP_MIP_BIAS=auto-soft` (disabling `LARP_DLSS_BIAS_MASK` shimmer).
+  - **Zero-Cache-Rebuild GPU Optimizations (`v3.8`–`v3.9`, Cache: NONE):**
+    - `#5498` (`rt.rs`): forces `PREFER_FAST_TRACE` on static & rehydrated world BLASes (keeping `PREFER_FAST_BUILD` on moving dynamic BLASes).
+    - `#1485` + deferred-worker bugfix (`barriers.rs`): deduplicates & subsumes redundant global barriers in **both** sync `title_groups` and `LARP_DEFER_RECORD=worker` (`title_groups_read`).
+    - `#5501` (`barriers.rs`, `host.rs`, `list.rs`, `resource.rs`): scoped Enhanced Texture barriers on `ID3D12Device10` for depth-UAV colour twins instead of global pipeline flushes.
+    - `#2335` + `#995` (`rt.rs`, `build.rs`, 6 RT V-buffer shaders): moves `rt_counts` to `DEFAULT` VRAM and strips `rt_count` atomics from release `.dxil` builds + targeted `uav_barrier_for` in `rt::give_sizes`.
+    - `#5603` (`191ecaed66eea3b1.compute.hlsl`, `shader_replace.rs`): structured `-O3` `CS_ShadowRenderTiledCascades` (`40,712 B` / `269` PHIs vs `173 KB` / `5,182` PHIs), running natively at `-O3` on Blackwell 616–620.
+    - `#5497` + `#5401` (`pipeline`), copy-queue `ExecuteCommandLists` batching (`host.rs`), `#5522` 4 KiB typed buffer view slack, and `#5484` pre-copy RT AS & positions-pool UAV barriers.
+    - Restored alpha-tested RT reflections by making `#3813` `nvidia-opaque/` builds opt-in only (`LARP_OPAQUE_RAYS=1`).
+  - **CPU Hygiene & Upstream Stability Rollup (`v3.7`–`v3.9`, Cache: NONE):**
+    - `#4991` `QueryWorkingSetEx` fast-path (`6 us` vs `1–18 ms` `VirtualQuery`), `#4495` zero-alloc 4 KiB BAR1 stripe locks + parallel `larp-drain-mirrors` worker, `#1025` `O(|H|)` `finals::Held::retain` + `SmallFinals`, `hooks.rs` `16 ms` `wait_on_address`, plus `#5464`, `#5507`, `#5470`, `#5399`, `#5504`, `#5488`, `#5145`, `#5557`, `#5556`, `#5538`, `#5466`, `#5323`, `#5071`, `#4499`, `#4362`.
 - **Pacer Present, WDDM VRAM Priorities & AVX2 SIMD Suite (`v3.6`, Cache: NONE):**
   - **Frame-Pacer Title `Present()` (`#4495` `d3f4f39`):** moves the title's DXGI `Present()` onto the pacer thread so the title thread no longer stalls ~25 ms/frame in `Present()` while keeping our `v3.2` async overlapped `eval_fg`.
   - **WDDM Residency Priorities for 8 GB VRAM (`#3288`):** marks D3D12MA RT/DS pools, oversized RT/DS committed heaps, `alias pool`, and `ownedslab` as WDDM `HIGH`/`Critical`/`Elevated` while streamed textures stay `NORMAL` — eliminating WDDM eviction of active frame targets on long sessions (**`MAX_VRAM` `7,435 -> 6,009 MB`**, worst stutter `3,039 -> 255 ms` `-91.6%`, `p95` `51.15 -> 44.98 ms`, `p99` `64.59 -> 54.89 ms` on the test laptop!).

@@ -1,6 +1,6 @@
-# Larp-Fox Changelog (v2.1 – v3.6)
+# Larp-Fox Changelog (v2.1 – v3.9)
 
-**Authors (Larp-Fox fork):** [flirsys](https://github.com/flirsys) & **Antigravity (made by Fox)** (forked from [larpcity/larp](https://github.com/larpcity/larp) / [Marvisak/VIctory](https://github.com/Marvisak/VIctory)).
+**Authors (Larp-Fox fork):** [flirsys](https://github.com/flirsys) & **Gemini / Antigravity (made by Fox)** (forked from [larpcity/larp](https://github.com/larpcity/larp) / [Marvisak/VIctory](https://github.com/Marvisak/VIctory)).
 
 > **Testing & Hardware Disclaimer:**
 > Every Larp-Fox optimization in this fork was built and tested **exclusively on one laptop**:
@@ -31,10 +31,37 @@
 | `v3.3` | **`3.23 ms`** (`max 4.9 ms`, `back.open 0.00 ms`, `behind_us 0.80 ms`) | **`0.60 ms`** | `~85` (`h=0, o=0`) | Background `PreOpened` helper command-list pool (`allocator.Reset()` + `list.Reset()` off submit thread, reaped from `relay_worker`) |
 | `v3.4`–`v3.5` | `3.87 ms` @ 7,412 draws (`p95 51.15 ms`, `p99 64.59 ms`, `VRAM 7,435 MB`) | `0.78 ms` | `~85` (`h=0, o=0`) | **Cache: NONE!** Zero-alloc `<=48B` inline `enum Op` queue, deferred `BeginQuery`/`EndQuery`, urgent submit-path drain, 8 defer workers, `draw.rs` `last_list_view` + `Scratch` reuse, `#3951` 4x NVMe `dstorage`, `#3986` incremental stage sweep |
 | **`v3.6`** | **`3.29 ms`** (`fps 27.49`, **`p95 44.98 ms`**, **`p99 54.89 ms`**, **`VRAM 6,009 MB`**) | `0.78 ms` | `~85` (`h=0, o=0`) | **Cache: NONE!** Frame-pacer title `Present()` (`#4495 d3f4f39`), WDDM residency priorities (`#3288`), AVX2/BMI2 BCPack (`#4764`), AVX2+FMA DSP/XMA (`#4649`), `#4219` skip `State::clear`, `#4495` fast `texevents` + single-lock mip send (`8e8af78`, `2c2f518`), `#4447` quiet audio shutdown |
+| `v3.7`–`v3.8` | `3.1 ms` | `0.68 ms` | `~80` (`h=0, o=0`) | **Cache: NONE!** `#4991` `QueryWorkingSetEx` fast-path, `#4495` 4 KiB BAR1 stripe locks + parallel `larp-drain-mirrors`, `#5071`/`#4362`, Smart Preload + 12t dynamic `CompileGate`, `#5497`/`#5401` root-sig opts, copy-queue batching, `#5522`, `#5484`, opt-in `#3813` |
+| **`v3.9`** | **`1.8–3.0 ms`** (`0` dropped PSOs, `25 s` warm menu preload) | **`0.59–0.70 ms`** | `~66–105` (`h=0, o=0`) | **Cache: NONE!** Wave-1 Smart Preload, `#1816` `poolheap` RT/DS split fix, DLSS CNN `E`/`C`/`F` + 16× AF on all upscalers, `#5498` static BLAS fast-trace, `#1485` barrier dedup (sync + deferred worker), `#5501` scoped depth-twin Enhanced Barriers, `#2335`+`#995` VRAM RT counts & stripped release atomics, `#5603` 40.7 KB structured `-O3` shadow shader, `#1025` `finals.rs`, plus 13 upstream stability/race fixes |
 
 ---
 
 ## Release Notes
+
+### `v3.9` — Wave-1 Smart Preload, DLSS CNN `E`/`C`/`F`, `#1816` Poolheap Fix, GPU Perf Suite & Upstream Stability (`Cache: NONE`)
+- **Wave-1 Smart Preload (`crates/larp-gpu/src/pipeline/make.rs`):**
+  - Upgrades `v3.8` Smart Preload so every Wave-1 unique shader primer (`~14k` shaders) is queued once at the menu to warm NVIDIA's driver cache while skipping `~76k` redundant Wave-2 sibling PSOs (`~25 s` warm startup, **0** in-play compile freezes vs `178.5 s` in `v3.8`).
+- **Night Water Red-Blue Outline Fix (`#1816`, `crates/larp-gpu/src/poolheap.rs`):**
+  - Splits RT/DS targets, non-RT textures, and buffers into separate heaps (`one_heap = false`) and disables RT/DS target aliasing by default (`LARP_ALIAS_RT_SHARE=1` opt-in), eliminating `#1816` night water outlines while preserving non-RT/buffer VRAM savings.
+- **DLSS CNN Presets `E`/`C`/`F` & Visual Hygiene (`crates/larp-game/src/settings.rs`, `crates/larp-gpu/src/sampler.rs`, `bin/launch.ps1`, `settings.ini`):**
+  - Exposes NVIDIA's classic CNN presets `E` (default — crisp non-generative image, faster than Transformer `K`/`M`), `C`, and `F` in `F10` / `settings.ini`.
+  - Unlocks `LARP_ANISO_16=1` (16× anisotropic filtering) across all upscalers including native `OWN`.
+  - Switches to `LARP_MIP_BIAS=auto-soft` and disables `LARP_DLSS_BIAS_MASK` to eliminate NGX shimmer.
+  - Explicit `resolution = 1920x1080` in `settings.ini` prevents `series-x.cmd` from accidentally rendering 4K (`3840x2160`) on 1080p 8 GB laptops; **`series-s.cmd`** remains recommended on 8 GB VRAM for locked 30 FPS.
+- **GPU Performance Bundle (`Cache: NONE`, zero changes in `crates/larp-shader`):**
+  - `#5498` (`rt.rs`): forces `PREFER_FAST_TRACE` on static and rehydrated world BLASes while keeping `LARP_RT_FAST_BUILD_DYNAMIC_BLAS=1` for moving BLASes.
+  - `#1485` + deferred-worker fix (`barriers.rs`): adds `Global::subsumes` and `Read::coalesce_globals` to **both** `title_groups` and `title_groups_read` (`LARP_DEFER_RECORD=worker`).
+  - `#5501` (`barriers.rs`, `host.rs`, `list.rs`, `resource.rs`): creates depth-UAV colour/plane twins via `ID3D12Device10::CreateCommittedResource3` and synchronizes them with scoped Enhanced Texture barriers instead of global pipeline flushes.
+  - `#2335` + `#995` (`rt.rs`, `apps/larp/build.rs`, 6 RT V-buffer `.hlsl` replacements): moves `Ready::counts` (`u252`) to `DEFAULT` VRAM and strips `rt_count` atomics from release `.dxil` builds (`-DLARP_RT_COUNTS` only under `diagnostics`) + targeted `uav_barrier_for` in `rt::give_sizes`.
+  - `#5603` (`shaders/replace/191ecaed66eea3b1.compute.hlsl`, `shader_replace.rs`): structured `-O3` `CS_ShadowRenderTiledCascades` (`40,712 B` / `269` PHIs vs `173 KB` / `5,182` PHIs), enabled natively on Blackwell 616–620 drivers (`STRUCTURED_O3_MAX_BYTES = 80_000`).
+- **CPU Hygiene & Upstream Stability Rollup:**
+  - `#1025` (`finals.rs`): `O(|H|)` `Held::retain`, `SmallFinals` inline storage, and batched marks.
+  - `apps/larp/src/hooks.rs`: raises `wait_on_address` fallback timeout `1 ms -> 16 ms` (-90% spurious 1 kHz kernel wakeups).
+  - Upstream fixes: `#5464` (`rt.rs` `PERFORM_UPDATE` validation & intra-batch overlap UAV barriers), `#5507` (`host.rs`/`rt.rs` cross-queue RT ordering in `Touch::meet`), `#5470` (`shadow.rs` retire outside `BUFFERS.write()`), `#5399` (`host.rs`/`texevents.rs` batched `slots_showing_batch` & dedup upload retirement), `#5504` (`draw.rs` `HeapPass` release ordering), `#5488` (`descriptor/host.rs` `Shifts` backing buffer lifetime), `#5145` (`descriptor/stage.rs` clear retired staged descriptors), `#5557` (`HostTexture::stated` bounds saturation), `#5556` (`tablefill`), `#5538` (`streamed`), `#5466` (`wcheap`), `#5323` (`primitive` f16 ties-to-even + NaN), `#4499` (`retain_built_graphics` commit guard).
+
+### `v3.7`–`v3.8` — `QueryWorkingSetEx`, 4 KiB BAR1 Stripes, Parallel Mirror Drains, Root-Sig Opts & Smart Preload (`Cache: NONE`)
+- **Loader & Memory (`v3.7`):** `#4991` `QueryWorkingSetEx` fast-path in `writable_end` (`6 us` vs `1–18 ms` `VirtualQuery` stall), `#4495` `47e7d732` zero-alloc 4 KiB piece-by-piece BAR1 stripe locks over 256 stripes, `#4495` `5712c2c9` parallel `larp-drain-mirrors` worker, `#5071` skip untouched pre-reset heap-pass slots overlapping GPU-taken buffers, `#4362` next-page cache decay.
+- **GPU & Reflections (`v3.8`):** `#5497` `DATA_STATIC_WHILE_SET_AT_EXECUTE` on `SLOT_STRIDES`/`SLOT_SHIFTS`, `#5401` unused shader stage `DENY_*` root-signature flags, batched `copy_queue` `ExecuteCommandLists` in `signal_copies` (`copy_exec` `-41%`), `#5522` 4 KiB typed buffer view slack, `#5484` pre-copy RT AS & positions-pool UAV barriers, and made `#3813` `nvidia-opaque/` builds opt-in (`LARP_OPAQUE_RAYS=1`) to preserve alpha-tested RT reflections on glass/foliage/fences.
 
 ### `v3.6` — Pacer Present, WDDM VRAM Priorities, AVX2 SIMD & Fast `texevents` (`Cache: NONE`)
 - **Frame-Pacer Title `Present()` (`#4495` `d3f4f39`, `crates/larp-gpu/src/dlssfg.rs`):**
