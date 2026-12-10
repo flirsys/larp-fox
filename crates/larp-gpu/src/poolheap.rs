@@ -61,12 +61,13 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
-    D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_NONE,
-    D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESIDENCY_PRIORITY,
-    D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
-    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_HEAP_TIER_2,
-    ID3D12Device1, ID3D12Heap, ID3D12Pageable, ID3D12Resource,
+    D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+    D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES,
+    D3D12_HEAP_FLAG_NONE, D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT,
+    D3D12_RESIDENCY_PRIORITY, D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESOURCE_DESC,
+    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ID3D12Device1, ID3D12Heap, ID3D12Pageable,
+    ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -435,17 +436,15 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         alignment: u64,
         heap: usize,
     }
-    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
-    // SAFETY: a plain query into a structure of the size given.
-    let one_heap = unsafe {
-        host.device.CheckFeatureSupport(
-            D3D12_FEATURE_D3D12_OPTIONS,
-            (&raw mut options).cast(),
-            size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS>() as u32,
-        )
-    }
-    .is_ok()
-        && options.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0;
+    // Always split alias heaps by resource class (RT/DS, non-RT textures, buffers)
+    // and disallow RT/DS target aliasing unless explicitly opted in via
+    // `LARP_ALIAS_RT_SHARE=1`: Tier-2 unified aliasing caused night shoreline
+    // red-blue/neon outline corruption (#1816/#1484). Splitting keeps ~400-500 MB
+    // VRAM savings from non-RT/buffer aliasing while isolating RT/DS targets.
+    let one_heap = false;
+    let alias_rt_ds = std::env::var("LARP_ALIAS_RT_SHARE")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
     let mut ones: Vec<One> = Vec::new();
     let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
     for (&address, m) in members.range(range.0..range.1) {
@@ -480,7 +479,13 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     let mut shares: Vec<Vec<bool>> = vec![vec![false; ones.len()]; ones.len()];
     for there in by_page.values() {
         for &i in there {
+            if !alias_rt_ds && ones[i].heap == 0 {
+                continue;
+            }
             for &j in there {
+                if !alias_rt_ds && ones[j].heap == 0 {
+                    continue;
+                }
                 shares[i][j] = i != j;
             }
         }

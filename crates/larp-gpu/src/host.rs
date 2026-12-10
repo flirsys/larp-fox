@@ -4184,6 +4184,11 @@ pub(crate) struct HostList {
     /// addresses (from, to), for the order between the host queues
     /// ([`Touch`]).
     card_reads: Mutex<Vec<(usize, usize, usize)>>,
+    /// Whether this list recorded ray-tracing traversal reads (`rt::structure`
+    /// or `rt::heap_structures`) or acceleration-structure/positions writes
+    /// (`rt::record_jobs` or `rt::copied`), for cross-queue ordering in [`Touch`] (#5507).
+    rt_read: std::sync::atomic::AtomicBool,
+    rt_write: std::sync::atomic::AtomicBool,
     /// What the title's list holds that this host list does not show, as
     /// [`Repeat`] bits; set when a submission takes it ([`HostList::mark`]).
     repeat: std::sync::atomic::AtomicU8,
@@ -6591,6 +6596,10 @@ struct Touch {
     card: FastSet<usize>,
     /// The host copies the fills of [`fill_late`] read in the preludes.
     fills: FastSet<usize>,
+    /// Whether any list in this submission read or wrote host ray-tracing
+    /// acceleration structures / positions pools (#5507).
+    rt_read: bool,
+    rt_write: bool,
     /// The value of its host queue's fence signalled last before its
     /// lists: its marks (the signals behind its groups,
     /// [`Host::send_groups`]) and its fence are above it, and no other
@@ -6609,6 +6618,8 @@ impl Touch {
             to.entry(shadow).or_default().push((from, end));
         };
         for list in runs {
+            t.rt_read |= list.rt_read.load(Ordering::Relaxed);
+            t.rt_write |= list.rt_write.load(Ordering::Relaxed);
             for (&key, n) in list.named.lock().unwrap_or_else(|e| e.into_inner()).iter() {
                 t.textures.entry(key).or_insert(TexUse { write: false, bracket: false }).write |= n.write;
             }
@@ -6768,6 +6779,11 @@ fn meet(a: &Touch, b: &Touch) -> Shared {
         }
     }
     if !a.card.is_empty() && !b.card.is_empty() {
+        s.order = true;
+    }
+    // Order cross-queue ray-tracing structure/positions writes against any RT
+    // read or write on the other queue (non-RT compute still overlaps freely, #5507).
+    if (a.rt_write && (b.rt_read || b.rt_write)) || (b.rt_write && a.rt_read) {
         s.order = true;
     }
     s.held = a.meets_held(b) || b.meets_held(a);
@@ -9041,6 +9057,8 @@ impl Host {
                 indirect_args: Mutex::default(),
                 card_constants: Mutex::default(),
                 card_reads: Mutex::default(),
+                rt_read: std::sync::atomic::AtomicBool::new(false),
+                rt_write: std::sync::atomic::AtomicBool::new(false),
                 repeat: std::sync::atomic::AtomicU8::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
                 card_fills: Mutex::default(),
@@ -10394,19 +10412,16 @@ impl Host {
         }
         // Until this submission has finished (it is counted started).
         crate::texevents::sent_uploads(number, &arenas);
-        if !buffers.is_empty() {
-            retire_release(0, buffers);
-        }
+        retire_unique_upload_buffers(buffers);
         drop(resolved);
         reap_now(0, (seen, ops));
         MIPS_SUB_US[2].fetch_add(t_rec.elapsed().as_micros() as u64, Ordering::Relaxed);
         let t_remake = std::time::Instant::now();
-        for (handle, _) in shows {
-            let slots = crate::texevents::slots_showing(handle);
-            crate::mips::remade(slots.len() as u64);
-            for slot in slots {
-                crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
-            }
+        let handles: Vec<u64> = shows.into_iter().map(|(handle, _)| handle).collect();
+        let slots = crate::texevents::slots_showing_batch(&handles);
+        crate::mips::remade(slots.len() as u64);
+        for slot in slots {
+            crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
         }
         MIPS_SUB_US[3].fetch_add(t_remake.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
@@ -14118,6 +14133,8 @@ impl HostList {
         self.release_pass_dynamic();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).reuse();
+        self.rt_read.store(false, Ordering::Relaxed);
+        self.rt_write.store(false, Ordering::Relaxed);
         self.repeat.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         let now = now_ms();
@@ -14382,9 +14399,25 @@ impl HostList {
             named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
         }
         crate::cardzones::own(self, "layer: depth textures and their twins");
-        self.own_use(&twin.colour, if colour { COPY_DEST } else { COPY_SOURCE });
-        record_twin_copy(&self.list, depth, twin, sub, colour);
-        self.own_use(&twin.colour, UNORDERED_ACCESS);
+        if twin.enhanced {
+            let [to, back] = crate::barriers::around(
+                &twin.colour.texture,
+                crate::barriers::WHOLE,
+                crate::barriers::LAYOUT_UNORDERED_ACCESS,
+                if colour {
+                    crate::barriers::ACCESS_COPY_DEST
+                } else {
+                    crate::barriers::ACCESS_COPY_SOURCE
+                },
+            );
+            crate::barriers::record_textures_7(&self.list7, &[to]);
+            record_twin_copy(&self.list, depth, twin, sub, colour);
+            crate::barriers::record_textures_7(&self.list7, &[back]);
+        } else {
+            self.own_use(&twin.colour, if colour { COPY_DEST } else { COPY_SOURCE });
+            record_twin_copy(&self.list, depth, twin, sub, colour);
+            self.own_use(&twin.colour, UNORDERED_ACCESS);
+        }
         true
     }
 
@@ -14428,11 +14461,23 @@ impl HostList {
         let mut left = PASS_STATE_NONE;
         crate::query::outside(self, || {
             let [write, back] = crate::barriers::depth_written(depth);
-            crate::barriers::record_textures(&self.list, &[write]);
-            self.own_use(plane, PIXEL_SHADER_RESOURCE);
-            left = record_plane_pass(self, &depth.texture, &plane.texture);
-            self.own_use(plane, UNORDERED_ACCESS);
-            crate::barriers::record_textures(&self.list, &[back]);
+            if twin.enhanced {
+                let [plane_to, plane_back] = crate::barriers::around(
+                    &plane.texture,
+                    crate::barriers::WHOLE,
+                    crate::barriers::LAYOUT_UNORDERED_ACCESS,
+                    crate::barriers::ACCESS_SHADER_RESOURCE,
+                );
+                crate::barriers::record_textures_7(&self.list7, &[write, plane_to]);
+                left = record_plane_pass(self, &depth.texture, &plane.texture);
+                crate::barriers::record_textures_7(&self.list7, &[plane_back, back]);
+            } else {
+                crate::barriers::record_textures(&self.list, &[write]);
+                self.own_use(plane, PIXEL_SHADER_RESOURCE);
+                left = record_plane_pass(self, &depth.texture, &plane.texture);
+                self.own_use(plane, UNORDERED_ACCESS);
+                crate::barriers::record_textures(&self.list, &[back]);
+            }
         });
         if left != PASS_STATE_NONE {
             self.pass_state.fetch_max(left, Ordering::Relaxed);
@@ -14441,6 +14486,20 @@ impl HostList {
 
     pub(crate) fn set_bound_view_heap(&self, heap: usize) {
         self.bound_view_heap.store(heap, Ordering::Relaxed);
+    }
+
+    /// Notes that this list recorded a ray-tracing traversal read so cross-queue
+    /// submissions carrying RT structure/positions writes are ordered against it (#5507).
+    pub(crate) fn note_rt_read(&self) {
+        self.rt_read.store(true, Ordering::Relaxed);
+        self.dirty.store(true, Ordering::Relaxed);
+    }
+
+    /// Notes that this list recorded a ray-tracing structure/positions write so
+    /// cross-queue submissions carrying RT reads or writes are ordered against it (#5507).
+    pub(crate) fn note_rt_write(&self) {
+        self.rt_write.store(true, Ordering::Relaxed);
+        self.dirty.store(true, Ordering::Relaxed);
     }
 
     pub(crate) fn release_pass_dynamic(&self) {
@@ -22034,6 +22093,8 @@ pub(crate) mod pix_test_support {
             indirect_args: Mutex::default(),
             card_constants: Mutex::default(),
             card_reads: Mutex::default(),
+            rt_read: std::sync::atomic::AtomicBool::new(false),
+            rt_write: std::sync::atomic::AtomicBool::new(false),
             repeat: std::sync::atomic::AtomicU8::new(0),
             hudless: std::sync::atomic::AtomicU64::new(0),
             card_fills: Mutex::default(),
@@ -22412,5 +22473,79 @@ mod prelude_sends_tests {
         assert!(prefix.is_empty());
         assert_eq!(target, ["obj"]);
         assert!(ends.is_empty());
+    }
+}
+
+/// Deduplicates upload buffers by key and sums each unique buffer's width once (#5399).
+fn dedup_buffers_by_key<T>(
+    buffers: impl IntoIterator<Item = T>,
+    mut key_of: impl FnMut(&T) -> usize,
+    mut bytes_of: impl FnMut(&T) -> usize,
+) -> (Vec<T>, usize) {
+    let mut seen = FastSet::default();
+    let mut unique = Vec::new();
+    let mut total_bytes = 0usize;
+    for buffer in buffers {
+        if seen.insert(key_of(&buffer)) {
+            total_bytes = total_bytes.saturating_add(bytes_of(&buffer));
+            unique.push(buffer);
+        }
+    }
+    (unique, total_bytes)
+}
+
+/// Deduplicates upload `ID3D12Resource` handles by raw COM pointer and retires
+/// them in one `retire_release` batch weighted by unique buffer bytes (#5399).
+fn retire_unique_upload_buffers(buffers: impl IntoIterator<Item = ID3D12Resource>) {
+    let (unique, bytes) = dedup_buffers_by_key(
+        buffers,
+        |b| b.as_raw() as usize,
+        |b| {
+            // SAFETY: live D3D12 buffer resource.
+            usize::try_from(unsafe { b.GetDesc() }.Width).unwrap_or(usize::MAX)
+        },
+    );
+    if !unique.is_empty() {
+        retire_release(bytes, unique);
+    }
+}
+
+#[cfg(test)]
+mod v39_host_tests {
+    use super::{Touch, dedup_buffers_by_key, meet};
+
+    #[test]
+    fn meet_orders_cross_queue_rt_writes_without_serializing_non_rt_work() {
+        let none = Touch::default();
+        let read = Touch { rt_read: true, ..Touch::default() };
+        let write = Touch { rt_write: true, ..Touch::default() };
+        let both = Touch { rt_read: true, rt_write: true, ..Touch::default() };
+
+        assert!(meet(&write, &read).order);
+        assert!(meet(&read, &write).order);
+        assert!(meet(&write, &write).order);
+        assert!(meet(&both, &read).order);
+        assert!(meet(&read, &both).order);
+
+        assert!(!meet(&read, &read).order);
+        assert!(!meet(&write, &none).order);
+        assert!(!meet(&none, &write).order);
+        assert!(!meet(&read, &none).order);
+        assert!(!meet(&none, &none).order);
+    }
+
+    #[test]
+    fn deduplicates_upload_buffers_and_counts_unique_bytes_once() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct Buf {
+            ptr: usize,
+            bytes: usize,
+        }
+        let a = Buf { ptr: 0x1000, bytes: 32 << 20 };
+        let b = Buf { ptr: 0x2000, bytes: 12 << 20 };
+        let c = Buf { ptr: 0x3000, bytes: 32 << 20 };
+        let (unique, total_bytes) = dedup_buffers_by_key([a, a, b, a, c, b], |x| x.ptr, |x| x.bytes);
+        assert_eq!(unique, vec![a, b, c]);
+        assert_eq!(total_bytes, (32 + 12 + 32) << 20);
     }
 }

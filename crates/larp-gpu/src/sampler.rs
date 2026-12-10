@@ -48,7 +48,7 @@ fn aniso_16_active_for(
 ) -> bool {
     match setting {
         Aniso16Setting::Off => false,
-        Aniso16Setting::On => wanted && upscaler != crate::dlss::OWN,
+        Aniso16Setting::On => true,
         Aniso16Setting::Auto => wanted && upscaler == crate::dlss::DLSS && !on_wine,
     }
 }
@@ -326,9 +326,8 @@ mod tests {
                         !aniso_16_active_for(Aniso16Setting::Off, wanted, upscaler, on_wine),
                         "Off: wanted={wanted} upscaler={upscaler} on_wine={on_wine}"
                     );
-                    // Explicit On enables on any external upscaler (DLSS/FSR/DittoSR),
-                    // including under Wine/Proton, but stays off when upscaler is OWN or unwanted.
-                    let expect_on = wanted && upscaler != OWN;
+                    // Explicit On enables 16x AF on every upscaler including native (OWN).
+                    let expect_on = true;
                     assert_eq!(
                         aniso_16_active_for(Aniso16Setting::On, wanted, upscaler, on_wine),
                         expect_on,

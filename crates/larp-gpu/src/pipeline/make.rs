@@ -188,13 +188,15 @@ impl Pending {
         // held; released there, each was made again at its first draw, and
         // drawn whole with its base pipeline until then ([`ready`]), which
         // shows (dithered clouds flickering).
-        let keep_quad = !compute && keeps_quad_variant(self.base.is_some(), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
+        let commit_low = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
+        let keep_quad = !compute && keeps_quad_variant(self.base.is_some(), commit_low);
         // One the title created during its world's load (`LARP_KEEP_WORLD_LOAD`)
         // is made and kept too, as if a draw had asked for it, under the same
         // commit guard as the drawn ones and the quad mask variants.
-        let world = !compute
-            && kept_under_commit_guard(self.world.load(Ordering::Relaxed), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
-        let keep_resident = compute || keep_quad || keep_graphics_pipelines() || keep_drawn || world;
+        let world = !compute && kept_under_commit_guard(self.world.load(Ordering::Relaxed), commit_low);
+        let always_keep = compute || keep_graphics_pipelines();
+        let guarded = keep_drawn || keep_quad || world;
+        let keep_resident = always_keep || kept_under_commit_guard(guarded, commit_low);
         let warming = self.needs_blob_only(keep_resident);
         // A pipeline made only for its blob, whose blob the warm manifest
         // names and is on disk, is passed over without being described
@@ -258,15 +260,17 @@ impl Pending {
             return false;
         };
         let compiled_ok = made.is_some();
-        if made.is_none() || !self.release_if_unasked(keep_resident) {
-            if world && made.is_some() {
+        // A worker or the progress thread can pause retention while the driver builds (#4499).
+        // A draw that asked meanwhile still wins under the queue lock in release_if_unasked.
+        let keep_finished = always_keep
+            || (made.is_some()
+                && retain_built_graphics(guarded, &GUARDED_BUILDS, &DRAWN_COMMIT_LOW, refresh_drawn_commit_guard));
+        if made.is_none() || !self.release_if_unasked(keep_finished) {
+            if world && keep_finished && made.is_some() {
                 WORLD_LOAD_KEPT.fetch_add(1, Ordering::Relaxed);
             }
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
-            let prev = kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
-            if (keep_drawn || keep_quad || world) && made.is_some() && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
-                refresh_drawn_commit_guard();
-            }
+            kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
             let _ = self.made.set(made);
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
@@ -449,9 +453,28 @@ const COMMIT_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
 /// repeated calls when `WORLD_LOAD_MARKED` is stationary cannot spam Win32.
 const DRAWN_COMMIT_RECHECK_MS: u64 = 2_000;
 
+static GUARDED_BUILDS: AtomicU64 = AtomicU64::new(0);
 static DRAWN_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
 static DRAWN_COMMIT_WARNED: AtomicBool = AtomicBool::new(false);
 static DRAWN_COMMIT_LAST_CHECK_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Count only candidates subject to the commit guard (#4499). An ordinary draw
+/// on every stride boundary of the overall graphics counter used to suppress every sample.
+fn retain_built_graphics(
+    guarded: bool,
+    builds: &AtomicU64,
+    low: &AtomicBool,
+    refresh: impl FnOnce(),
+) -> bool {
+    if !guarded || low.load(Ordering::Relaxed) {
+        return false;
+    }
+    let previous = builds.fetch_add(1, Ordering::Relaxed);
+    if previous % DRAWN_COMMIT_CHECK_STRIDE == DRAWN_COMMIT_CHECK_STRIDE - 1 {
+        refresh();
+    }
+    !low.load(Ordering::Relaxed)
+}
 
 fn parse_keep_drawn_pipelines(value: Option<&str>) -> bool {
     !value.is_some_and(|v| {
@@ -1736,7 +1759,14 @@ fn listed() {
         // remaining sibling PSO variants behind them (Wave 2, ~37 ms each).
         let mut primed_shaders: std::collections::HashSet<usize> = std::collections::HashSet::new();
         let mut siblings: Vec<Arc<Pending>> = Vec::new();
-        let mut schedule_listed = |p: &Arc<Pending>, primers: &mut u64, sib_count: &mut u64| {
+        fn schedule_listed(
+            p: &Arc<Pending>,
+            primed_shaders: &mut std::collections::HashSet<usize>,
+            siblings: &mut Vec<Arc<Pending>>,
+            primers: &mut u64,
+            sib_count: &mut u64,
+            smart_skipped: &mut u64,
+        ) -> bool {
             let mut is_primer = p.computes();
             for key in p.stage_keys() {
                 if primed_shaders.insert(key) {
@@ -1746,22 +1776,34 @@ fn listed() {
             if is_primer {
                 queue(p);
                 *primers += 1;
+                true
+            } else if try_smart_skip_cold_graphics(p) {
+                *smart_skipped += 1;
+                false
             } else {
                 siblings.push(p.clone());
                 *sib_count += 1;
+                true
             }
-        };
+        }
         // What is read here is also what the first save of the list needs
         // of the files (`super::created::seed`), so that the blobs' writer
         // does not read and key them again; only when both read whole.
         let read = super::blobs::dir().map(|dir| super::created::read_listed(dir, |pending| {
             let p = shared(pending);
             if try_fast_skip_listed(&p) {
+                for key in p.stage_keys() {
+                    primed_shaders.insert(key);
+                }
                 fast_skipped += 1;
-            } else if try_smart_skip_cold_graphics(&p) {
-                smart_skipped += 1;
-            } else {
-                schedule_listed(&p, &mut wave1_primers, &mut wave2_siblings);
+            } else if schedule_listed(
+                &p,
+                &mut primed_shaders,
+                &mut siblings,
+                &mut wave1_primers,
+                &mut wave2_siblings,
+                &mut smart_skipped,
+            ) {
                 queued += 1;
             }
             // `LARP_QUAD_PREWARM=1`: also every pipeline that can take the
@@ -1781,8 +1823,16 @@ fn listed() {
                 && (with_variant.contains(p.key()) || (quad_prewarm() && g.takes_quad_mask()))
             {
                 let q = shared(Pending::quad_of(&p));
-                schedule_listed(&q, &mut wave1_primers, &mut wave2_siblings);
-                variants += 1;
+                if schedule_listed(
+                    &q,
+                    &mut primed_shaders,
+                    &mut siblings,
+                    &mut wave1_primers,
+                    &mut wave2_siblings,
+                    &mut smart_skipped,
+                ) {
+                    variants += 1;
+                }
             }
             p
         }));
