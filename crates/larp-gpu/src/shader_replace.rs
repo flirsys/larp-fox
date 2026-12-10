@@ -994,17 +994,16 @@ fn b8f3f797_replace_policy(
 }
 
 /// Whether a replacement's `nvidia-opaque/` build (`LARP_OPAQUE_RAYS` defined: every ray sees all
-/// geometry as opaque) is taken in place of its own. `LARP_OPAQUE_RAYS` decides when set: `1`/`on`
-/// or `0`/`off`. Else on an NVIDIA adapter under native Windows: there the non-opaque candidate walks
-/// of those programs hung an RTX 4080 (`DXGI_ERROR_DEVICE_HUNG`, #486) and the opaque ones never did.
-/// No other vendor's card, nor vkd3d-proton, has been tried with either, so they keep the programs as
-/// they were.
-fn opaque_rays(env_override: Option<&str>, native_nvidia: bool) -> bool {
-    match env_override.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("1" | "on") => true,
-        Some("0" | "off") => false,
-        _ => native_nvidia,
-    }
+/// geometry as opaque) is taken in place of its own. Opt-in only (`LARP_OPAQUE_RAYS=1`/`on`):
+/// forcing `RAY_FLAG_FORCE_OPAQUE` on the 4 reflection/V-buffer shaders (`41d94341`, `6d7fe774`,
+/// `36f04a4e`, `3592426e`) skips their alpha-testing candidate loops and breaks alpha reflections
+/// on glass, foliage, fences, and decals. Users hitting RTX 4080 `DXGI_ERROR_DEVICE_HUNG` (#486)
+/// can opt in with `LARP_OPAQUE_RAYS=1`.
+fn opaque_rays(env_override: Option<&str>, _native_nvidia: bool) -> bool {
+    matches!(
+        env_override.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on")
+    )
 }
 
 /// [`opaque_rays`] for this run, said once it is known. Reads the adapter only if the host D3D12
@@ -1440,19 +1439,17 @@ mod tests {
     }
 
     #[test]
-    fn opaque_rays_are_taken_on_native_nvidia_unless_the_environment_says_otherwise() {
+    fn opaque_rays_are_opt_in_only_to_preserve_alpha_tested_reflections() {
         use super::opaque_rays;
-        assert!(opaque_rays(None, true));
+        assert!(!opaque_rays(None, true));
         assert!(!opaque_rays(None, false));
         for on in ["1", "on", "ON", " 1 "] {
-            assert!(opaque_rays(Some(on), false), "{on:?} takes them on any adapter");
+            assert!(opaque_rays(Some(on), false), "{on:?} opts in on any adapter");
+            assert!(opaque_rays(Some(on), true), "{on:?} opts in on NVIDIA");
         }
-        for off in ["0", "off", "Off", " 0"] {
-            assert!(!opaque_rays(Some(off), true), "{off:?} keeps the programs as they were on NVIDIA too");
+        for off in ["0", "off", "Off", " 0", "auto", ""] {
+            assert!(!opaque_rays(Some(off), true), "{off:?} keeps normal alpha-tested RT shaders");
         }
-        // Anything else decides nothing.
-        assert!(opaque_rays(Some("auto"), true));
-        assert!(!opaque_rays(Some(""), false));
     }
 
     #[test]
