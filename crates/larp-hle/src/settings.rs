@@ -240,6 +240,16 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
         .map(Some)
 }
 
+fn parse_scale_env(text: &str, min: f64, max: f64) -> Option<f64> {
+    let t = text.trim();
+    let v = if let Some(pct) = t.strip_suffix('%') {
+        pct.trim().parse::<f64>().ok()? / 100.0
+    } else {
+        t.parse::<f64>().ok()?
+    };
+    (v.is_finite() && (min..=max).contains(&v)).then_some(v)
+}
+
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
@@ -329,6 +339,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
                     .map(|c| c.value)
             }
         }
+        Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
     };
     match value {
         Some(v) => Some((text.trim().to_owned(), v)),
@@ -363,6 +374,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
+        Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
+        Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
         Target::Language => {
             const LANG_TAGS: [&str; 10] =
                 ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru"];
@@ -421,6 +434,8 @@ fn ours_status(target: Target) -> String {
         Target::DlssPreset => larp_gpu::dlss::preset_status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
+        Target::CrowdDensity => crate::population::crowd_status(),
+        Target::TrafficDensity => crate::population::traffic_status(),
         Target::Language | Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
     }
 }
@@ -935,6 +950,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::CrowdDensity
+            | Target::TrafficDensity
             | Target::Language => None,
         }
     }
@@ -982,6 +999,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::CrowdDensity
+            | Target::TrafficDensity
             | Target::Language => {}
         }
     }

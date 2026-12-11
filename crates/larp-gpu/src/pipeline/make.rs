@@ -335,7 +335,7 @@ impl Pending {
     /// decoration bake draws its characters' skin once, while it loads.
     fn lasting(&self) -> bool {
         self.computes()
-            || self.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
+            || self.shaders.iter().any(|s| s.cull || crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
     }
 
     /// Its shaders with the title's names for them, from their containers
@@ -724,6 +724,7 @@ fn keep_graphics_pipelines() -> bool {
 struct SystemCommit {
     used: u64,
     limit: u64,
+    phys_available: u64,
 }
 
 impl SystemCommit {
@@ -738,14 +739,23 @@ impl SystemCommit {
         if unsafe { K32GetPerformanceInfo(&mut info, size) } == 0 || info.PageSize == 0 || info.CommitLimit == 0 {
             return None;
         }
+        let page = info.PageSize as u64;
         Some(Self {
-            used: (info.CommitTotal as u64).saturating_mul(info.PageSize as u64),
-            limit: (info.CommitLimit as u64).saturating_mul(info.PageSize as u64),
+            used: (info.CommitTotal as u64).saturating_mul(page),
+            limit: (info.CommitLimit as u64).saturating_mul(page),
+            phys_available: (info.PhysicalAvailable as u64).saturating_mul(page),
         })
     }
 
     fn headroom(&self) -> u64 {
         self.limit.saturating_sub(self.used)
+    }
+
+    /// Tightest of Windows virtual commit headroom and physical available RAM:
+    /// prevents cold shader compile bursts from exhausting physical RAM and
+    /// thrashing a system-managed pagefile while virtual commit still looks healthy.
+    fn compile_headroom(&self) -> u64 {
+        self.headroom().min(self.phys_available)
     }
 
     fn report(&self, threshold: u64, phase: &str) {
@@ -2008,13 +2018,14 @@ fn progress() {
                 last_compile_sample = Instant::now();
                 if let Some(commit) = SystemCommit::sample() {
                     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-                    let next = dynamic_compile_limit(logical, total_ram_gib(), Some(commit.headroom()), true);
+                    let next = dynamic_compile_limit(logical, total_ram_gib(), Some(commit.compile_headroom()), true);
                     if next != current_compile_limit {
                         current_compile_limit = next;
                         super::blobs::set_compile_limit(next);
                         tracing::info!(
                             compile_limit = next,
                             headroom_mib = commit.headroom() >> 20,
+                            phys_avail_mib = commit.phys_available >> 20,
                             "pipelines: adjusted dynamic compile limit while held at menu"
                         );
                     }
@@ -2474,7 +2485,7 @@ fn worker_count() -> (usize, usize) {
         None => dynamic_compile_limit(
             logical,
             ram_gib,
-            SystemCommit::sample().map(|c| c.headroom()),
+            SystemCommit::sample().map(|c| c.compile_headroom()),
             HOLD.load(Ordering::Relaxed),
         ),
     };
@@ -3179,10 +3190,12 @@ mod tests {
 
     #[test]
     fn commit_headroom_saturates_at_zero() {
-        let commit = SystemCommit { used: 60 << 30, limit: 64 << 30 };
+        let commit = SystemCommit { used: 60 << 30, limit: 64 << 30, phys_available: 2 << 30 };
         assert_eq!(commit.headroom(), 4 << 30);
+        assert_eq!(commit.compile_headroom(), 2 << 30);
         let over_limit = SystemCommit { used: 65 << 30, ..commit };
         assert_eq!(over_limit.headroom(), 0);
+        assert_eq!(over_limit.compile_headroom(), 0);
     }
 
     #[test]
@@ -3272,6 +3285,7 @@ mod tests {
         let shader = Arc::new(Shader {
             stage,
             hash: name.to_owned(),
+            cull: false,
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
@@ -3302,6 +3316,7 @@ mod tests {
         Arc::new(Shader {
             stage,
             hash: name.to_owned(),
+            cull: false,
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
@@ -4124,6 +4139,7 @@ mod tests {
         let shader = Arc::new(Shader {
             stage: "pixel",
             hash: "shared_ps".to_owned(),
+            cull: false,
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),

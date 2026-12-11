@@ -3819,6 +3819,7 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
                             vram_mb,
                             "host device: selected high-performance adapter"
                         );
+                        crate::drivercache::start();
                         return Ok(dev);
                     }
                     Err(e) => {

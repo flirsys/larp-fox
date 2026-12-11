@@ -158,6 +158,11 @@ fn workers() -> &'static [Mutex<Sender<Job>>] {
                 std::thread::Builder::new()
                     .name(format!("larp-dsp-{i}"))
                     .spawn(move || {
+                        #[cfg(target_arch = "x86_64")]
+                        // SAFETY: enabling FTZ+DAZ (bits 15 & 6) in MXCSR eliminates x86 subnormal DSP stalls.
+                        unsafe {
+                            std::arch::x86_64::_mm_setcsr(std::arch::x86_64::_mm_getcsr() | 0x8040);
+                        }
                         use windows_sys::Win32::System::Threading::{
                             GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
                         };

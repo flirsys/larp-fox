@@ -75,6 +75,8 @@ mod copystat;
 pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
+mod cullfirst;
+mod drivercache;
 mod draw;
 mod perf_flags;
 pub use perf_flags::opt_fence_wait;
