@@ -1,16 +1,28 @@
 # Larp-Fox (Personal Performance Fork of `larpcity/larp`)
 
 > [!WARNING]
-> **Hardware & Testing Disclaimer:** This fork (**Larp-Fox v3.9**) was developed and tested **ONLY on my own laptop** (`AMD Ryzen 7 H 255`, `16 GB RAM`, `NVIDIA GeForce RTX 5050 Laptop GPU 8 GB` with Resizable BAR / `GPU_UPLOAD`, `Windows 11 x64`, `1080p`).
-> It has **not** been tested on AMD Radeon, Intel Arc, non-ReBAR GPUs, Linux/Proton, or other hardware configurations. On **8 GB VRAM** GPUs, **`series-s.cmd`** is strongly recommended for locked 30 FPS; **`series-x.cmd`** runs the heavier Series X profile (`6,000–7,600 draws/frame`) and requires `resolution = 1920x1080` + `stream_budget = 2200` + `upscaler_mode = balanced`. Use at your own risk — Direct BAR1 `GPU_UPLOAD` paths fall back automatically to `DEFAULT` heaps if unsupported and can be disabled individually via `LARP_HEAP_DIRECT=0` and `LARP_BUFOBJ_DIRECT=0`.
+> **Hardware & Testing Disclaimer:** This fork (**Larp-Fox v4.0**) was developed and tested **ONLY on my own laptop** (`AMD Ryzen 7 H 255`, `16 GB RAM`, `NVIDIA GeForce RTX 5050 Laptop GPU 8 GB` with Resizable BAR / `GPU_UPLOAD`, `Windows 11 x64`, `1080p`).
+> It has **not** been tested on AMD Radeon, Intel Arc, non-ReBAR GPUs, Linux/Proton, or other hardware configurations. On **8 GB VRAM** GPUs, **`series-s.cmd`** is strongly recommended for locked 30 FPS (`med 30.0 fps`, `avg 28.6 fps`, `VRAM peak 6,790 MB` with `stream_budget = 1700` + `vrs_enabled = on` + `LARP_REFLEX_SLEEP = 0`); **`series-x.cmd`** runs the heavier Series X profile (`6,000–7,600 draws/frame`). Use at your own risk — Direct BAR1 `GPU_UPLOAD` paths fall back automatically to `DEFAULT` heaps if unsupported and can be disabled individually via `LARP_HEAP_DIRECT=0` and `LARP_BUFOBJ_DIRECT=0`.
 
-A performance-focused personal fork of [larpcity/larp](https://github.com/larpcity/larp) (itself a modified version of [VIctory](https://github.com/Marvisak/VIctory)), running an Xbox Series title natively on Windows from files the user supplies.
+A performance-focused personal fork of [larpcity/larp](https://github.com/larpcity/larp) (itself a modified version of [VIctory](https://github.com/Marvisak/VIctory)), with selected GPL-3.0-or-later ports from [skuza-oss/vodka](https://github.com/skuza-oss/vodka), running an Xbox Series title natively on Windows from files the user supplies.
 
 **Authors (Larp-Fox fork):** [flirsys](https://github.com/flirsys) & **Gemini / Antigravity (made by Fox)** — built on top of [larpcity/larp](https://github.com/larpcity/larp) and [Marvisak/VIctory](https://github.com/Marvisak/VIctory).
 
 **This repository contains no game files, code, saves, or assets.** Licensed under **GPL-3.0-or-later** ([LICENSE](LICENSE)).
 
-### What's New in Larp-Fox v3.9 (includes `v3.7`–`v3.8`, Full Details in [`LARP-FOX-CHANGES.md`](LARP-FOX-CHANGES.md))
+### What's New in Larp-Fox v4.0 (Full Details in [`LARP-FOX-CHANGES.md`](LARP-FOX-CHANGES.md))
+- **VODKA High-Value Ports (`skuza-oss/vodka`, GPL-3.0-or-later) + Locked-30 FPS 8 GB Tuning (`v4.0`, Partial Cache ~5–7%):**
+  - **5 New Compute Replacement Shaders (`shaders/replace/`):** adds `0908c3a85098c08c` (`CS_CloudDensityField`), `940c2635dc1312f4` (`Screen-Space Radiance Probe GI` SSS/translucent tile pass), `a25ed0e3d4d521ba` (`CS_ProjectionIteration`), `eae3498e6553afa8` (`CS_CalcRasterClassificationListCounts`), and `f0c91b4d2578f5bf` (`CS_GenerateMaterialMasks`) — bringing total active replacements to `114 usable` (`318` `.dxil` artifacts).
+  - **O(log N) NVIDIA DXCache Working-Set Trimmer (`drivercache.rs`):** trims cold `NVIDIA\DXCache\*.nvph` mappings from the Windows working set on an idle thread (`LARP_DRIVER_CACHE_TRIM`), reclaiming 2–3 GB of system RAM on 16 GB PCs.
+  - **Culling-Chain Residency Guard (`cullfirst.rs`):** never skips or evicts culling / depth-pyramid compute & pixel PSOs (`LARP_CULL_FIRST=1` default), eliminating flickering trees/objects.
+  - **8 GB VRAM DLSS-G Hotfix (`slfg.rs`):** treats Streamline `eWarnOutOfVRAM (39)` as non-fatal so DLSS Frame Generation stays active past ~7 GB VRAM.
+  - **Physical RAM Compile Guard (`pipeline/make.rs`):** `SystemCommit::compile_headroom()` bounds cold shader compile concurrency by the tighter of virtual commit headroom and `PhysicalAvailable`, preventing 16 GB pagefile thrash.
+  - **Live Population Sliders (`population.rs`, `#2563`):** adds live `crowd_density` and `traffic_density` (`0%`–`150%`) to the `F10` menu and `settings.ini` via 5 title density getter detours (build 1.0.2.1).
+  - **Audio MXCSR `FTZ+DAZ` & Tear-Free Atomic Mouse (`apu.rs`, `dsp.rs`, `mousehook.rs`):** flushes x86_64 denormals (`0x8040`) on APU/DSP audio workers and packs `(dx, dy)` mouse motion into a single `AtomicU64` pair to eliminate diagonal tearing.
+  - **Mirror Makeup & Compact MRT Export Fix (`#3260`/`#3261`, `larp-shader`):** maps hardware color export slots through `PS_CB_SHADER_MASK` and adds `bounded_scalar_reads` for mirror makeup shaders (~93% of existing D3D12 PSO blobs stay cached; only ~5–7% recompile once).
+  - **Measured on test laptop (14.6 min Series S 1080p, DLSS Performance Preset E, FG off, `stream_budget = 1700`, `vrs_enabled = on`, `LARP_REFLEX_SLEEP = 0`, `crowd/traffic = 85%`):** **median `30.0 fps`** (`avg 28.6 fps`, `p10 25.4 fps`, `CPU prep 2.5 ms`, `VRAM peak 6,790 MB / 7,009 MB`, `0` dropped PSOs).
+
+### Previous Milestone: Larp-Fox v3.9 (includes `v3.7`–`v3.8`)
 - **Wave-1 Smart Preload, Zero In-Play Shader Freezes & Visual Fixes (`v3.9`, Cache: NONE):**
   - **Wave-1 Smart Preload (`pipeline/make.rs`):** precompiles compute + drawn/quad graphics AND all Wave-1 unique shader primers once at the menu (`~25 s` warm start, skipping `~76k` redundant Wave-2 sibling PSOs) with a dynamic RAM-aware 12-thread `CompileGate` — eliminating `13 s` in-play cold-compile stalls (`dropped without host pipeline: 0`, `CPU prep 1.8–3.0 ms/frame` on the test laptop). Opt-out: `LARP_SMART_PRELOAD=0`.
   - **Fixes `#1816` Night Water Red-Blue Outline (`poolheap.rs`):** splits RT/DS, non-RT textures, and buffers into separate heaps (`one_heap = false`) and disables RT/DS target aliasing by default (`LARP_ALIAS_RT_SHARE=1` opt-in), keeping non-RT/buffer VRAM savings without corrupting night water edges.

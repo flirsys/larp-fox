@@ -1,6 +1,6 @@
-# Larp-Fox Changelog (v2.1 – v3.9)
+# Larp-Fox Changelog (v2.1 – v4.0)
 
-**Authors (Larp-Fox fork):** [flirsys](https://github.com/flirsys) & **Gemini / Antigravity (made by Fox)** (forked from [larpcity/larp](https://github.com/larpcity/larp) / [Marvisak/VIctory](https://github.com/Marvisak/VIctory)).
+**Authors (Larp-Fox fork):** [flirsys](https://github.com/flirsys) & **Gemini / Antigravity (made by Fox)** (forked from [larpcity/larp](https://github.com/larpcity/larp) / [Marvisak/VIctory](https://github.com/Marvisak/VIctory), with selected GPL-3.0-or-later ports from [skuza-oss/vodka](https://github.com/skuza-oss/vodka)).
 
 > **Testing & Hardware Disclaimer:**
 > Every Larp-Fox optimization in this fork was built and tested **exclusively on one laptop**:
@@ -33,10 +33,32 @@
 | **`v3.6`** | **`3.29 ms`** (`fps 27.49`, **`p95 44.98 ms`**, **`p99 54.89 ms`**, **`VRAM 6,009 MB`**) | `0.78 ms` | `~85` (`h=0, o=0`) | **Cache: NONE!** Frame-pacer title `Present()` (`#4495 d3f4f39`), WDDM residency priorities (`#3288`), AVX2/BMI2 BCPack (`#4764`), AVX2+FMA DSP/XMA (`#4649`), `#4219` skip `State::clear`, `#4495` fast `texevents` + single-lock mip send (`8e8af78`, `2c2f518`), `#4447` quiet audio shutdown |
 | `v3.7`–`v3.8` | `3.1 ms` | `0.68 ms` | `~80` (`h=0, o=0`) | **Cache: NONE!** `#4991` `QueryWorkingSetEx` fast-path, `#4495` 4 KiB BAR1 stripe locks + parallel `larp-drain-mirrors`, `#5071`/`#4362`, Smart Preload + 12t dynamic `CompileGate`, `#5497`/`#5401` root-sig opts, copy-queue batching, `#5522`, `#5484`, opt-in `#3813` |
 | **`v3.9`** | **`1.8–3.0 ms`** (`0` dropped PSOs, `25 s` warm menu preload) | **`0.59–0.70 ms`** | `~66–105` (`h=0, o=0`) | **Cache: NONE!** Wave-1 Smart Preload, `#1816` `poolheap` RT/DS split fix, DLSS CNN `E`/`C`/`F` + 16× AF on all upscalers, `#5498` static BLAS fast-trace, `#1485` barrier dedup (sync + deferred worker), `#5501` scoped depth-twin Enhanced Barriers, `#2335`+`#995` VRAM RT counts & stripped release atomics, `#5603` 40.7 KB structured `-O3` shadow shader, `#1025` `finals.rs`, plus 13 upstream stability/race fixes |
+| **`v4.0`** | **`2.5 ms`** (`med 30.0 fps`, `avg 28.6 fps`, `p10 25.4 fps`, `VRAM max 6,790 MB`) | **`0.60 ms`** | `~75–95` (`h=0, o=0`) | **Partial Cache (~5–7%):** Ported VODKA 5 compute replacement shaders, `drivercache.rs` DXCache RAM trimmer, `cullfirst.rs` culling PSO guard, `slfg.rs` 8 GB VRAM `eWarnOutOfVRAM` fix, physical RAM compile guard, `#2563` live `crowd_density`/`traffic_density` sliders, APU/DSP MXCSR `FTZ+DAZ`, atomic 64-bit `(dx, dy)` mouse pair, and `#3260`/`#3261` mirror makeup shader fix |
 
 ---
 
 ## Release Notes
+
+### `v4.0` — VODKA Port Suite (5 Compute Shaders, DXCache RAM Trimmer, `cullfirst`, 8 GB DLSS-G, Live Population Sliders & `#3260/#3261` Mirror Makeup Fix)
+- **5 New Compute Replacement Shaders (`shaders/replace/`, ported from `skuza-oss/vodka`):**
+  - `0908c3a85098c08c.compute.hlsl` (`CS_CloudDensityField`), `940c2635dc1312f4.compute.hlsl` (`Screen-Space Radiance Probe GI` SSS/translucent tile pass), `a25ed0e3d4d521ba.compute.hlsl` (`CS_ProjectionIteration`), `eae3498e6553afa8.compute.hlsl` (`CS_CalcRasterClassificationListCounts`), and `f0c91b4d2578f5bf.compute.hlsl` (`CS_GenerateMaterialMasks`). All 5 compile cleanly via DXC (`usable=114, refused=0`, `318` total `.dxil` files).
+- **NVIDIA DXCache Working-Set Trimmer (`crates/larp-gpu/src/drivercache.rs`, `host.rs`):**
+  - Background `THREAD_PRIORITY_IDLE` worker with O(log N) `skip_allocation` trims cold `\NVIDIA\DXCache\*.nvph` file views from the process working set (`LARP_DRIVER_CACHE_TRIM`), freeing 2–3 GB of system RAM on 16 GB laptops.
+- **Culling-Chain Residency Guard (`crates/larp-gpu/src/cullfirst.rs`, `pipeline.rs`, `pipeline/make.rs`):**
+  - Marks culling and depth-pyramid compute/pixel shaders as lasting (`LARP_CULL_FIRST=1` default) so they are never skipped or evicted, preventing flickering trees/geometry.
+- **8 GB VRAM DLSS-G Fix & Physical RAM Compile Guard (`slfg.rs`, `pipeline/make.rs`):**
+  - Treats Streamline `eWarnOutOfVRAM (39)` as non-fatal in `slDLSSGGetState` so DLSS-G stays running past ~7 GB VRAM.
+  - Extends `SystemCommit` with `PhysicalAvailable` (`compile_headroom()`) so cold shader compiles throttle before exhausting physical RAM on 16 GB systems.
+- **Live Crowd & Traffic Density Sliders (`crates/larp-hle/src/population.rs`, `apps/larp/src/hooks.rs`, `settings.rs`, `#2563`):**
+  - Installs 5 verified 1.0.2.1 population density getter detours and exposes live `crowd_density` / `traffic_density` (`0%`–`150%`, `LARP_CROWD_DENSITY` / `LARP_TRAFFIC_DENSITY`) in the `F10` menu and `settings.ini`.
+- **Audio Denormal Flushing & Tear-Free Mouse Input (`apu.rs`, `dsp.rs`, `mousehook.rs`):**
+  - Sets x86_64 MXCSR `FTZ+DAZ` (`0x8040`) on APU and DSP worker threads to avoid denormal CPU spikes.
+  - Packs `(dx, dy)` mouse deltas into a single 64-bit `AtomicPair(AtomicU64)` to eliminate diagonal X/Y tearing.
+- **Mirror Makeup & Compact MRT Export Fix (`#3260`/`#3261`, `crates/larp-shader`):**
+  - Parses `PS_CB_SHADER_MASK` (`0x13c`) in `native.rs`, maps hardware color outputs cleanly in `lower.rs`, and adds `bounded_scalar_reads.rs` (`0xfd67_a8f1_ed9d_bd52`, `0x99c7_7b68_6a2d_332c`). Triggers a one-time partial recompile (~5–7% of pipelines; ~93% of existing D3D12 PSO cache stays valid).
+- **8 GB Locked-30 FPS Config Tuning (`launch.ps1`, `options.ini`, `settings.ini`):**
+  - Enabled `LARP_REFLEX_SLEEP = '0'` + `reflex = on` (cuts `3.2–4.4 ms/frame` GPU title idle wait at 90% load), `stream_budget = 1700` (eliminates `8,448 MB` VRAM spillover -> `6,790 MB` peak under `7,009 MB` budget), `vrs_enabled = on`, and `crowd_density`/`traffic_density = 85%`.
+  - Measured on the test laptop (14.6 min in-world Series S 1080p, DLSS Performance Preset E, FG off): **median `30.0 fps`** (`avg 28.6 fps`, `p10 25.4 fps`, `CPU prep 2.5 ms`, `0` dropped PSOs; `1,339` workspace tests passed).
 
 ### `v3.9` — Wave-1 Smart Preload, DLSS CNN `E`/`C`/`F`, `#1816` Poolheap Fix, GPU Perf Suite & Upstream Stability (`Cache: NONE`)
 - **Wave-1 Smart Preload (`crates/larp-gpu/src/pipeline/make.rs`):**
